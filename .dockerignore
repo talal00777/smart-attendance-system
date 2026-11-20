@@ -1,0 +1,16 @@
+*
+!requirements-production.txt
+!Dockerfile
+!app_v3.py
+!wsgi.py
+!gunicorn.conf.py
+!attendance/
+!attendance/**
+!static/
+!static/**
+!templates/
+!templates/**
+!scripts/
+!scripts/import_postgres.py
+**/__pycache__/
+**/*.pyc

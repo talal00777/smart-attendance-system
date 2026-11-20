@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Smart Attendance · Classroom</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='v3.css') }}">
+  <script type="module" src="{{ url_for('static', filename='v3.js') }}"></script>
+</head>
+<body>
+<header class="topbar"><a class="brand" href="/">S<span class="brand-name">Smart Attendance</span></a><span class="prototype">LOCAL PROTOTYPE</span><div id="identity"></div><button id="logout" class="quiet" hidden>Sign out</button></header>
+<main>
+  <section class="intro"><p class="eyebrow">A CLEAR RECORD, A FAIR PROCESS</p><h1>Your classroom.<br>Your presence.</h1><p>Two checkpoints. One registered passkey. Location checked only when you verify attendance.</p></section>
+  <div id="notice" class="notice" hidden></div>
+  <section id="auth-panel" class="grid two">
+    <article class="card"><span class="step">01 / WELCOME BACK</span><h2>Sign in with a passkey</h2><p>Use the credential registered to your university account. Your device may offer fingerprint, face or PIN verification.</p><button id="login">Sign in</button></article>
+    <article class="card"><span class="step">FIRST TIME HERE?</span><h2>Register your device</h2><p>Use the single-use invitation supplied by your authorised operator after your identity check.</p><form id="register-form"><label>Enrolment invitation<input name="invitation" id="invitation" type="password" required autocomplete="off"></label><button>Register passkey</button></form></article>
+  </section>
+  <section id="workspace" hidden>
+    <div class="section-title"><div><p class="eyebrow">YOUR WORKSPACE</p><h2 id="workspace-title">Attendance</h2></div><button id="refresh" class="quiet">Refresh</button></div>
+    <div id="student-tools" class="card" hidden>
+      <h2>Verify a checkpoint</h2><p>Scan the current classroom QR. Once accepted, complete device and location verification in under one minute.</p>
+      <div class="actions"><button id="camera">Open camera</button><button id="stop-camera" class="quiet" hidden>Stop camera</button><label class="file-button">Scan QR image<input id="qr-file" type="file" accept="image/*"></label></div>
+      <video id="camera-view" muted playsinline hidden></video>
+      <p id="attempt-status" aria-live="polite"></p><button id="retry-result" class="quiet" hidden>Check submitted result</button>
+      <details><summary>Use a decoded QR payload</summary><form id="payload-form"><label>Current QR payload<input id="qr-payload" name="qr" autocomplete="off" required placeholder="SAT3:…"></label><button>Verify checkpoint</button></form><p class="hint">The same server expiry, passkey and location checks apply.</p></details>
+    </div>
+    <section id="professor-tools" class="card" hidden><h2>Create a class session</h2><form id="session-form" class="form-row"><label>Class title<input name="title" required maxlength="120"></label><label id="professor-field" hidden>Professor<select name="professor_id" id="professor-select"></select></label><button>Create session</button></form></section>
+    <section id="admin-tools" hidden>
+      <div class="grid two">
+        <article class="card"><h2>Campus boundary</h2><p>Configure legitimate coordinates. This development circle is changeable; saved versions preserve in-flight attempts.</p><form id="boundary-form"><label>Boundary label<input name="label" required maxlength="120" placeholder="Campus test boundary"></label><div class="grid two compact"><label>Latitude<input name="latitude" type="number" step="any" min="-90" max="90" required></label><label>Longitude<input name="longitude" type="number" step="any" min="-180" max="180" required></label><label>Radius (metres)<input name="radius_m" type="number" min="1" max="100000" required></label><label>Maximum uncertainty (metres)<input name="accuracy_limit_m" type="number" min="1" max="10000" required></label></div><button>Save boundary version</button></form></article>
+        <article class="card"><h2>Provision an account</h2><form id="user-form"><label>Student/staff reference<input name="reference" required maxlength="120"></label><label>Display name<input name="name" required maxlength="120"></label><label>Role<select name="role"><option value="student">Student</option><option value="professor">Professor</option><option value="admin">Administrator</option></select></label><button>Create invitation</button></form><div id="invitation-result" class="invitation" hidden></div></article>
+      </div>
+      <article class="card"><h2>Credential recovery</h2><p>Perform an identity recheck before continuing. Recovery revokes existing passkeys and login sessions.</p><form id="recovery-form" class="form-row"><label>Account<select id="recovery-user" name="user_id"></select></label><label>Reason (no location or biometric data)<input name="reason" required maxlength="300"></label><label class="check"><input type="checkbox" name="identity_checked" required>I have rechecked this person's identity.</label><button>Issue replacement invitation</button></form></article>
+    </section>
+    <div class="form-row"><label>Session view<select id="session-scope"><option value="active">Active sessions</option><option value="archived">Archived sessions</option><option value="all">All sessions</option></select></label><label>Find a session<input id="session-search" type="search" placeholder="Search by class title"></label></div>
+    <div id="sessions" class="grid two"></div>
+    <section id="session-detail" class="card" hidden><div class="section-title"><h2 id="detail-title">Session</h2><button id="close-detail" class="quiet">Close panel</button></div><div id="detail-controls"></div><div id="qr-display" hidden><div class="qr-layout"><img id="qr-image" alt="Current rotating classroom attendance QR"><div><span class="badge" id="qr-stage"></span><h3>Scan. Verify. Complete.</h3><p>QR tokens rotate every four seconds and expire within five seconds.</p><p id="qr-status" aria-live="polite"></p><button id="hide-qr" class="quiet">Hide QR</button></div></div></div><div id="roster"></div></section>
+  </section>
+  <footer><strong>Your privacy.</strong> Location is checked only during verification. Fingerprints are not stored. Technical problems can be reviewed and do not automatically mark you absent.<p>Use test accounts during development. Institutional use requires a records-retention policy.</p></footer>
+</main>
+</body>
+</html>
