@@ -1,5 +1,6 @@
 from functools import wraps
 import hashlib
+import ipaddress
 import json
 import math
 import secrets
@@ -28,6 +29,45 @@ def uid():
 
 def digest(value):
     return hashlib.sha256(value.encode()).hexdigest()
+
+
+def parse_trusted_proxies(raw):
+    networks = []
+    if not raw:
+        return networks
+    for entry in str(raw).split(','):
+        token = entry.strip()
+        if not token:
+            continue
+        try:
+            networks.append(ipaddress.ip_network(token, strict=False))
+        except ValueError as exc:
+            raise ValueError(f'Invalid TRUSTED_PROXY_IPS entry: {token}') from exc
+    return networks
+
+
+def client_ip():
+    """Return the effective client IP, honouring X-Forwarded-For only from explicit trusted proxies."""
+    remote = request.remote_addr or 'unknown'
+    networks = current_app.config.get('TRUSTED_PROXY_NETWORKS') or ()
+    if not networks:
+        return remote
+    try:
+        peer = ipaddress.ip_address(remote)
+    except ValueError:
+        return remote
+    if not any(peer in net for net in networks):
+        return remote
+    forwarded = request.headers.get('X-Forwarded-For', '')
+    hops = [part.strip() for part in forwarded.split(',') if part.strip()]
+    for candidate in reversed(hops):
+        try:
+            address = ipaddress.ip_address(candidate)
+        except ValueError:
+            return remote
+        if not any(address in net for net in networks):
+            return str(address)
+    return str(ipaddress.ip_address(hops[0])) if hops else remote
 
 
 def body():
@@ -71,25 +111,52 @@ def page_info(rows, limit, offset):
             'next_offset': offset + limit if len(rows) > limit else None}
 
 
-def audit(db, actor, action, target, details=None):
+def audit(db, actor, action, target, details=None, stamp=None):
     # Callers pass structured, whitelisted metadata, never request payloads.
     db.execute('INSERT INTO audit(actor_id,action,target,details,created_at) VALUES(?,?,?,?,?)',
-               (actor, action, target, json.dumps(details or {}, sort_keys=True), now()))
+               (actor, action, target, json.dumps(details or {}, sort_keys=True), now() if stamp is None else stamp))
 
 
-def limited(bucket, identity, limit):
-    key = digest(f'{bucket}:{identity}')
-    with transaction() as db:
-        lock_resource(db, 'rate', key)
-        stamp = now()
-        row = db.execute('SELECT * FROM rate_limits WHERE key=?', (key,)).fetchone()
-        if row is None or stamp >= row['started_at'] + 60:
-            db.execute('''INSERT INTO rate_limits VALUES(?,?,1) ON CONFLICT(key)
-                DO UPDATE SET started_at=excluded.started_at,count=1''', (key, stamp))
-        elif row['count'] >= limit:
-            raise ApiError('Too many attempts. Retry shortly; this is not an absence.', 429, 'RETRY_LATER')
-        else:
-            db.execute('UPDATE rate_limits SET count=count+1 WHERE key=?', (key,))
+class DatabaseRateLimiter:
+    """Shared database-backed rate limiter; replaceable via app.extensions['rate_limiter']."""
+
+    def consume(self, bucket, identity, limit, window_seconds=60):
+        key = digest(f'{bucket}:{identity}')
+        with transaction() as db:
+            lock_resource(db, 'rate', key)
+            stamp = now()
+            row = db.execute('SELECT started_at,count FROM rate_limits WHERE key=?', (key,)).fetchone()
+            if row is None or stamp >= row['started_at'] + window_seconds:
+                db.execute('''INSERT INTO rate_limits(key,started_at,count) VALUES(?,?,1) ON CONFLICT(key)
+                    DO UPDATE SET started_at=excluded.started_at,count=1''', (key, stamp))
+            elif row['count'] >= limit:
+                raise ApiError('Too many attempts. Retry shortly; this is not an absence.', 429, 'RETRY_LATER')
+            else:
+                db.execute('UPDATE rate_limits SET count=count+1 WHERE key=?', (key,))
+
+
+_DEFAULT_LIMITER = DatabaseRateLimiter()
+
+
+def limited(bucket, identity, limit, window_seconds=60):
+    limiter = current_app.extensions.get('rate_limiter', _DEFAULT_LIMITER)
+    limiter.consume(bucket, identity, limit, window_seconds=window_seconds)
+
+
+def prune_ephemeral_rows(db, stamp=None):
+    """Remove expired ephemeral tokens/challenges/counters and unreferenced expired auth rows."""
+    cutoff = now() if stamp is None else stamp
+    counts = {}
+    counts['qr_tokens'] = db.execute('DELETE FROM qr_tokens WHERE expires_at<?', (cutoff,)).rowcount
+    counts['auth_challenges'] = db.execute('DELETE FROM auth_challenges WHERE expires_at<?', (cutoff,)).rowcount
+    counts['rate_limits'] = db.execute('DELETE FROM rate_limits WHERE started_at<?', (cutoff - 60,)).rowcount
+    # Keep login_sessions referenced by attempts for foreign-key/history integrity.
+    counts['login_sessions'] = db.execute('''DELETE FROM login_sessions WHERE expires_at<?
+        AND NOT EXISTS(SELECT 1 FROM attempts a WHERE a.login_hash=login_sessions.hash)''', (cutoff - 3600,)).rowcount
+    counts['invitations'] = db.execute('''DELETE FROM invitations WHERE (used_at IS NOT NULL OR expires_at<?)
+        AND expires_at<? AND NOT EXISTS(SELECT 1 FROM auth_challenges c WHERE c.invitation_hash=invitations.hash)''',
+        (cutoff, cutoff - 3600)).rowcount
+    return counts
 
 
 def require_user(*roles):
@@ -114,15 +181,21 @@ def require_user(*roles):
     return decorate
 
 
-def session_access(session_id, manage=False):
+def session_access(session_id, manage=False, lock_mode=None):
+    from .academics import structure_lock
     db = get_db()
+    structure_lock(db)
     if is_postgres(db) and db.mode == 'write':
-        lock_resource(db, 'session', session_id, shared=not manage)
+        shared = (lock_mode == 'shared') if lock_mode is not None else (not manage)
+        lock_resource(db, 'session', session_id, shared=shared)
     session = db.execute('SELECT * FROM class_sessions WHERE id=?', (session_id,)).fetchone()
     if session is None:
         raise ApiError('Session not found.', 404, 'NOT_FOUND')
     user = g.user
-    manager = user['role'] == 'admin' or (user['role'] == 'professor' and session['professor_id'] == user['id'])
+    co_staff = (user['role'] == 'professor' and session['offering_id'] is not None and db.execute(
+        'SELECT 1 FROM offering_instructors WHERE offering_id=? AND user_id=?',
+        (session['offering_id'], user['id'])).fetchone() is not None)
+    manager = user['role'] == 'admin' or (user['role'] == 'professor' and (session['professor_id'] == user['id'] or co_staff))
     enrolled = user['role'] == 'student' and db.execute(
         'SELECT 1 FROM enrolments WHERE session_id=? AND user_id=?', (session_id, user['id'])).fetchone()
     if (manage and not manager) or (not manage and not (manager or enrolled)):

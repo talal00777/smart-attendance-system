@@ -1,5 +1,4 @@
 import json
-import secrets
 import sqlite3
 
 from flask import Blueprint, current_app, g, jsonify, request
@@ -9,29 +8,38 @@ from webauthn.helpers import bytes_to_base64url, base64url_to_bytes
 from webauthn.helpers.structs import (AuthenticatorSelectionCriteria, ResidentKeyRequirement,
                                      UserVerificationRequirement, PublicKeyCredentialDescriptor)
 
-from .common import ApiError, audit, body, digest, limited, now, require_user, text, uid
-from .db import get_db, transaction, lock_resource
+from .common import ApiError, audit, body, client_ip, digest, limited, now, require_user, text, uid
+from .db import read_snapshot, transaction, lock_resource
 
 auth = Blueprint('v3_auth', __name__, url_prefix='/api/v3')
 
 
-def invite_user(db, user_id, actor_id=None):
+def invite_user(db, user_id, actor_id=None, ttl=None, purpose='initial', stamp=None):
+    if purpose not in ('initial', 'recovery', 'additional_device'):
+        raise ApiError('Invalid invitation purpose.')
+    if ttl is None:
+        ttl = int(current_app.config.get('INVITATION_TTL_SECONDS', 900))
+    if not isinstance(ttl, (int, float)) or isinstance(ttl, bool) or not 60 <= ttl <= 259200:
+        raise ApiError('Invitation lifetime must be between 60 and 259200 seconds.')
     lock_resource(db, 'user', user_id)
     token = uid()
-    db.execute('UPDATE invitations SET used_at=? WHERE user_id=? AND used_at IS NULL', (now(), user_id))
-    db.execute('INSERT INTO invitations VALUES(?,?,?,NULL,?)', (digest(token), user_id, now()+900, now()))
-    audit(db, actor_id, 'INVITATION_CREATED', user_id)
+    stamp = now() if stamp is None else stamp
+    db.execute('UPDATE invitations SET used_at=? WHERE user_id=? AND used_at IS NULL', (stamp, user_id))
+    db.execute('INSERT INTO invitations(hash,user_id,expires_at,used_at,created_at,purpose) VALUES(?,?,?,NULL,?,?)',
+               (digest(token), user_id, stamp + ttl, stamp, purpose))
+    audit(db, actor_id, 'INVITATION_CREATED', user_id, {'purpose': purpose, 'ttl_seconds': int(ttl)}, stamp=stamp)
     return token
 
 
-def create_user(db, reference, name, role, actor_id=None):
+def create_user(db, reference, name, role, actor_id=None, ttl=None, stamp=None):
     if role not in ('student', 'professor', 'admin'):
         raise ApiError('Invalid role.')
     identifier = uid()
+    stamp = now() if stamp is None else stamp
     db.execute('INSERT INTO users(id,reference,name,role,created_at) VALUES(?,?,?,?,?)',
-               (identifier, reference, name, role, now()))
-    audit(db, actor_id, 'USER_CREATED', identifier, {'role': role})
-    return identifier, invite_user(db, identifier, actor_id)
+               (identifier, reference, name, role, stamp))
+    audit(db, actor_id, 'USER_CREATED', identifier, {'role': role}, stamp=stamp)
+    return identifier, invite_user(db, identifier, actor_id, ttl=ttl, purpose='initial', stamp=stamp)
 
 
 def auth_options(db, user_id, challenge=None, timeout=60000):
@@ -45,7 +53,7 @@ def auth_options(db, user_id, challenge=None, timeout=60000):
     )
 
 
-def verify_assertion(db, assertion, challenge, user_id=None):
+def verify_assertion(db, assertion, challenge, user_id=None, stamp=None):
     if not isinstance(assertion, dict) or not isinstance(assertion.get('id'), str):
         raise ApiError('Invalid passkey assertion.', 400, 'VERIFICATION_FAILED')
     owner = db.execute('SELECT user_id FROM credentials WHERE id=?', (assertion['id'],)).fetchone()
@@ -70,19 +78,22 @@ def verify_assertion(db, assertion, challenge, user_id=None):
     except Exception as exc:
         raise ApiError('Passkey verification failed. Retry or request help; no absence was created.',
                        400, 'VERIFICATION_FAILED') from exc
-    db.execute('UPDATE credentials SET sign_count=?,backed_up=? WHERE id=?',
-               (verified.new_sign_count, int(verified.credential_backed_up), credential['id']))
+    used_at = now() if stamp is None else stamp
+    db.execute('UPDATE credentials SET sign_count=?,backed_up=?,last_used_at=? WHERE id=?',
+               (verified.new_sign_count, int(verified.credential_backed_up), used_at, credential['id']))
     return credential['user_id']
 
 
-def new_login(db, user_id):
+def new_login(db, user_id, stamp=None):
     token, csrf = uid(), uid()
+    stamp = now() if stamp is None else stamp
     old = request.cookies.get('attendance_session')
     if old:
         # Keep hash rows for attempt foreign keys, but revoke their validity.
-        db.execute('UPDATE login_sessions SET expires_at=? WHERE hash=?', (now(), digest(old)))
-    db.execute('INSERT INTO login_sessions VALUES(?,?,?,?,?)',
-               (digest(token), user_id, digest(csrf), now()+current_app.config['LOGIN_TTL'], now()))
+        db.execute('UPDATE login_sessions SET expires_at=CASE WHEN expires_at<? THEN expires_at ELSE ? END WHERE hash=?',
+                   (stamp, stamp, digest(old)))
+    db.execute('INSERT INTO login_sessions(hash,user_id,csrf_hash,expires_at,created_at) VALUES(?,?,?,?,?)',
+               (digest(token), user_id, digest(csrf), stamp + current_app.config['LOGIN_TTL'], stamp))
     response = jsonify({'ok': True, 'csrf': csrf})
     secure = current_app.config['ORIGIN'].startswith('https://')
     response.set_cookie('attendance_session', token, httponly=True, secure=secure, samesite='Strict',
@@ -94,18 +105,21 @@ def new_login(db, user_id):
 
 @auth.post('/auth/register/options')
 def register_options():
-    limited('registration', request.remote_addr, current_app.config['AUTH_RATE_LIMIT'])
+    limited('registration', client_ip(), current_app.config['AUTH_RATE_LIMIT'])
     data = body()
     invitation_hash = digest(text(data, 'invitation', 200))
+    limited('registration-invite', invitation_hash, current_app.config['ACCOUNT_AUTH_RATE_LIMIT'])
     with transaction() as db:
+        stamp = now()
         row = db.execute('''SELECT i.*,u.reference,u.name FROM invitations i JOIN users u ON u.id=i.user_id
             WHERE i.hash=? AND i.used_at IS NULL AND i.expires_at>? AND u.active=1''',
-            (invitation_hash, now())).fetchone()
+            (invitation_hash, stamp)).fetchone()
         if row is None:
             raise ApiError('Invitation is invalid or expired. Contact your authorised operator.', 400, 'INVALID_INVITATION')
         lock_resource(db, 'user', row['user_id'])
+        stamp = now()
         row = db.execute('''SELECT i.*,u.reference,u.name FROM invitations i JOIN users u ON u.id=i.user_id
-            WHERE i.hash=? AND i.used_at IS NULL AND i.expires_at>? AND u.active=1''', (invitation_hash, now())).fetchone()
+            WHERE i.hash=? AND i.used_at IS NULL AND i.expires_at>? AND u.active=1''', (invitation_hash, stamp)).fetchone()
         if row is None:
             raise ApiError('Invitation is invalid or expired. Contact your authorised operator.', 400, 'INVALID_INVITATION')
         options = generate_registration_options(
@@ -115,32 +129,40 @@ def register_options():
                 resident_key=ResidentKeyRequirement.REQUIRED, require_resident_key=True,
                 user_verification=UserVerificationRequirement.REQUIRED),
             exclude_credentials=[PublicKeyCredentialDescriptor(id=base64url_to_bytes(c['id'])) for c in
-                db.execute('SELECT id FROM credentials WHERE user_id=?', (row['user_id'],))],
+                db.execute('SELECT id FROM credentials WHERE user_id=? AND revoked=0', (row['user_id'],))],
         )
         challenge_id = uid()
         # Latest options invalidate previous options for this invitation.
         db.execute('UPDATE auth_challenges SET used=1 WHERE invitation_hash=?', (invitation_hash,))
         db.execute('INSERT INTO auth_challenges(id,kind,user_id,invitation_hash,challenge,expires_at,used,issued_at) VALUES(?,?,?,?,?,?,0,?)',
                    (challenge_id, 'registration', row['user_id'], invitation_hash, options.challenge,
-                    min(now()+60, row['expires_at']), now()))
-    return jsonify({'challenge_id': challenge_id, 'options': json.loads(options_to_json(options))})
+                    min(stamp + 60, row['expires_at']), stamp))
+    return jsonify({'challenge_id': challenge_id, 'purpose': row['purpose'], 'options': json.loads(options_to_json(options))})
 
 
 @auth.post('/auth/register/complete')
 def register_complete():
-    limited('registration-complete', request.remote_addr, current_app.config['AUTH_RATE_LIMIT'])
+    limited('registration-complete', client_ip(), current_app.config['AUTH_RATE_LIMIT'])
     data = body()
+    identifier = text(data, 'challenge_id', 100)
+    raw_label = data.get('label', '')
+    if raw_label is None:
+        raw_label = ''
+    if not isinstance(raw_label, str) or len(raw_label.strip()) > 80:
+        raise ApiError('Device label must be at most 80 characters.')
+    label = raw_label.strip()
+    limited('registration-challenge', identifier, current_app.config['ACCOUNT_AUTH_RATE_LIMIT'])
     with transaction() as db:
-        identifier = text(data, 'challenge_id', 100)
         owner = db.execute("SELECT user_id FROM auth_challenges WHERE id=? AND kind='registration'", (identifier,)).fetchone()
         if owner is not None:
             lock_resource(db, 'user', owner['user_id'])
         lock_resource(db, 'challenge', identifier)
-        challenge = db.execute('''SELECT c.*,i.expires_at AS invite_expiry,i.used_at FROM auth_challenges c
+        challenge = db.execute('''SELECT c.*,i.expires_at AS invite_expiry,i.used_at,i.purpose FROM auth_challenges c
             JOIN invitations i ON i.hash=c.invitation_hash WHERE c.id=? AND c.kind='registration' ''',
-            (text(data, 'challenge_id', 100),)).fetchone()
+            (identifier,)).fetchone()
+        pre_stamp = now()
         if (challenge is None or challenge['used'] or challenge['used_at'] is not None
-                or now() >= min(challenge['expires_at'], challenge['invite_expiry'])):
+                or pre_stamp >= min(challenge['expires_at'], challenge['invite_expiry'])):
             raise ApiError('Registration challenge expired or already used.', 400, 'CHALLENGE_EXPIRED')
         if db.execute('SELECT 1 FROM users WHERE id=? AND active=1', (challenge['user_id'],)).fetchone() is None:
             raise ApiError('Account is inactive. Contact the administrator.', 403, 'ACCOUNT_INACTIVE')
@@ -152,56 +174,68 @@ def register_complete():
             )
         except Exception as exc:
             raise ApiError('Passkey registration could not be verified.', 400, 'VERIFICATION_FAILED') from exc
-        if now() >= min(challenge['expires_at'], challenge['invite_expiry']):
+        stamp = now()
+        if stamp >= min(challenge['expires_at'], challenge['invite_expiry']):
             raise ApiError('Registration deadline expired.', 400, 'CHALLENGE_EXPIRED')
+        cred_id = bytes_to_base64url(verified.credential_id)
         try:
-            db.execute('INSERT INTO credentials VALUES(?,?,?,?,?,0,?)',
-                       (bytes_to_base64url(verified.credential_id), challenge['user_id'],
-                        verified.credential_public_key, verified.sign_count, int(verified.credential_backed_up), now()))
+            db.execute('''INSERT INTO credentials(id,user_id,public_key,sign_count,backed_up,revoked,created_at,label,last_used_at,revoked_at,revoked_by)
+                VALUES(?,?,?,?,?,0,?,?,?,NULL,NULL)''',
+                       (cred_id, challenge['user_id'], verified.credential_public_key,
+                        verified.sign_count, int(verified.credential_backed_up), stamp, label, stamp))
         except sqlite3.IntegrityError as exc:
             raise ApiError('Credential is already registered.', 409, 'CREDENTIAL_EXISTS') from exc
         db.execute('UPDATE auth_challenges SET used=1 WHERE id=?', (challenge['id'],))
-        db.execute('UPDATE invitations SET used_at=? WHERE hash=?', (now(), challenge['invitation_hash']))
-        audit(db, challenge['user_id'], 'PASSKEY_REGISTERED', challenge['user_id'])
-        response = new_login(db, challenge['user_id'])
+        db.execute('UPDATE invitations SET used_at=? WHERE hash=?', (stamp, challenge['invitation_hash']))
+        audit(db, challenge['user_id'], 'PASSKEY_REGISTERED', challenge['user_id'],
+              {'purpose': challenge['purpose'], 'backed_up': bool(verified.credential_backed_up)}, stamp=stamp)
+        response = new_login(db, challenge['user_id'], stamp=stamp)
     return response
 
 
 @auth.post('/auth/login/options')
 def login_options():
-    limited('login', request.remote_addr, current_app.config['AUTH_RATE_LIMIT'])
+    limited('login', client_ip(), current_app.config['AUTH_RATE_LIMIT'])
+    request.get_json(silent=True)
     options = generate_authentication_options(rp_id=current_app.config['RP_ID'],
                                               user_verification=UserVerificationRequirement.REQUIRED)
     identifier = uid()
     with transaction() as db:
+        stamp = now()
         db.execute('INSERT INTO auth_challenges(id,kind,user_id,invitation_hash,challenge,expires_at,used,issued_at) VALUES(?,?,NULL,NULL,?,?,0,?)',
-                   (identifier, 'login', options.challenge, now()+60, now()))
+                   (identifier, 'login', options.challenge, stamp + 60, stamp))
     return jsonify({'challenge_id': identifier, 'options': json.loads(options_to_json(options))})
 
 
 @auth.post('/auth/login/complete')
 def login_complete():
-    limited('login-complete', request.remote_addr, current_app.config['AUTH_RATE_LIMIT'])
+    limited('login-complete', client_ip(), current_app.config['AUTH_RATE_LIMIT'])
     data = body()
+    identifier = text(data, 'challenge_id', 100)
+    credential = data.get('credential')
+    if isinstance(credential, dict) and isinstance(credential.get('id'), str):
+        limited('login-credential', credential['id'], current_app.config['ACCOUNT_AUTH_RATE_LIMIT'])
     with transaction() as db:
-        identifier = text(data, 'challenge_id', 100)
-        credential = data.get('credential')
         owner = db.execute('SELECT user_id FROM credentials WHERE id=?', (credential.get('id'),)).fetchone() if isinstance(credential, dict) and isinstance(credential.get('id'), str) else None
         if owner is not None:
             lock_resource(db, 'user', owner['user_id'])
         lock_resource(db, 'challenge', identifier)
         challenge = db.execute("SELECT * FROM auth_challenges WHERE id=? AND kind='login'",
-                               (text(data, 'challenge_id', 100),)).fetchone()
+                               (identifier,)).fetchone()
         if challenge is None or challenge['used'] or now() >= challenge['expires_at']:
             raise ApiError('Login challenge expired or already used.', 400, 'CHALLENGE_EXPIRED')
-        user_id = verify_assertion(db, data.get('credential'), bytes(challenge['challenge']))
-        deactivated = db.execute("SELECT max(created_at) FROM audit WHERE action='STUDENT_DEACTIVATED' AND target=?", (user_id,)).fetchone()[0]
+        stamp = now()
+        user_id = verify_assertion(db, credential, bytes(challenge['challenge']), stamp=stamp)
+        deactivated = db.execute(
+            "SELECT max(created_at) FROM audit WHERE action IN ('STUDENT_DEACTIVATED','USER_DEACTIVATED') AND target=?",
+            (user_id,)).fetchone()[0]
         if deactivated is not None and challenge['issued_at'] <= deactivated:
             raise ApiError('Sign-in challenge predates account deactivation. Start a fresh sign-in.', 400, 'CHALLENGE_EXPIRED')
-        if now() >= challenge['expires_at']:
+        stamp = now()
+        if stamp >= challenge['expires_at']:
             raise ApiError('Login deadline expired.', 400, 'CHALLENGE_EXPIRED')
         db.execute('UPDATE auth_challenges SET used=1 WHERE id=?', (challenge['id'],))
-        response = new_login(db, user_id)
+        response = new_login(db, user_id, stamp=stamp)
     return response
 
 
@@ -211,12 +245,72 @@ def me():
     return jsonify({key: g.user[key] for key in ('id', 'reference', 'name', 'role')})
 
 
+@auth.get('/me/credentials')
+@require_user()
+def my_credentials():
+    with read_snapshot() as db:
+        rows = db.execute('''SELECT id,label,backed_up,revoked,created_at,last_used_at,revoked_at
+            FROM credentials WHERE user_id=? ORDER BY created_at DESC''', (g.user['id'],)).fetchall()
+    return jsonify({'credentials': [dict(r) for r in rows]})
+
+
+@auth.get('/users/<user_id>/credentials')
+@require_user('admin')
+def user_credentials(user_id):
+    with read_snapshot() as db:
+        if db.execute('SELECT 1 FROM users WHERE id=?', (user_id,)).fetchone() is None:
+            raise ApiError('User not found.', 404, 'NOT_FOUND')
+        rows = db.execute('''SELECT id,label,backed_up,revoked,created_at,last_used_at,revoked_at,revoked_by
+            FROM credentials WHERE user_id=? ORDER BY created_at DESC''', (user_id,)).fetchall()
+    return jsonify({'credentials': [dict(r) for r in rows]})
+
+
+@auth.post('/users/<user_id>/credentials/<cred_id>/revoke')
+@require_user('admin')
+def revoke_single_credential(user_id, cred_id):
+    data = body()
+    reason = text(data, 'reason', 300)
+    with transaction(extra_users=[user_id]) as db:
+        cred = db.execute('SELECT id,revoked FROM credentials WHERE id=? AND user_id=?', (cred_id, user_id)).fetchone()
+        if cred is None:
+            raise ApiError('Credential not found for this account.', 404, 'NOT_FOUND')
+        if cred['revoked']:
+            return jsonify({'ok': True, 'unchanged': True})
+        stamp = now()
+        db.execute('UPDATE credentials SET revoked=1,revoked_at=?,revoked_by=? WHERE id=?',
+                   (stamp, g.user['id'], cred_id))
+        audit(db, g.user['id'], 'CREDENTIAL_REVOKED', user_id, {'credential_id': cred_id[:24], 'reason': reason}, stamp=stamp)
+    return jsonify({'ok': True})
+
+
+@auth.post('/users/<user_id>/invite-device')
+@require_user('admin')
+def invite_additional_device(user_id):
+    data = body()
+    if data.get('identity_checked') is not True:
+        raise ApiError('An authorised identity recheck is required.')
+    reason = text(data, 'reason', 300)
+    ttl = data.get('ttl_seconds')
+    with transaction(extra_users=[user_id]) as db:
+        if db.execute('SELECT 1 FROM users WHERE id=? AND active=1', (user_id,)).fetchone() is None:
+            raise ApiError('Active user not found.', 404)
+        stamp = now()
+        token = invite_user(db, user_id, g.user['id'], ttl=ttl, purpose='additional_device', stamp=stamp)
+        audit(db, g.user['id'], 'ADDITIONAL_DEVICE_INVITED', user_id, {'reason': reason}, stamp=stamp)
+    effective_ttl = int(ttl if ttl is not None else current_app.config.get('INVITATION_TTL_SECONDS', 900))
+    return jsonify({'invitation': token, 'purpose': 'additional_device', 'expires_in': effective_ttl})
+
+
 @auth.post('/auth/logout')
 @require_user()
 def logout():
+    request.get_json(silent=True)
     with transaction() as db:
-        db.execute('UPDATE login_sessions SET expires_at=? WHERE hash=?', (now(), g.user['login_hash']))
+        stamp = now()
+        db.execute('UPDATE login_sessions SET expires_at=CASE WHEN expires_at<? THEN expires_at ELSE ? END WHERE hash=?',
+                   (stamp, stamp, g.user['login_hash']))
     response = jsonify({'ok': True})
-    response.delete_cookie('attendance_session')
-    response.delete_cookie('attendance_csrf')
+    secure = current_app.config['ORIGIN'].startswith('https://')
+    response.delete_cookie('attendance_session', secure=secure, samesite='Strict')
+    response.delete_cookie('attendance_csrf', secure=secure, samesite='Strict')
     return response
