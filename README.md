@@ -2,7 +2,13 @@
 
 Smart Attendance is a university attendance web application. Professors display a rotating QR code at two checkpoints, and students scan it with their phones. Each scan requires a registered passkey and a location check against the configured campus boundary.
 
-The application runs on Flask with SQLite for local use or PostgreSQL for hosted deployments. The browser interface includes student attendance history, professor session controls and administrator account management.
+The application runs on Flask with SQLite for local use or PostgreSQL for hosted deployments. Students have a course dashboard for each semester. Professors manage their assigned courses, rosters and class sessions. Administrators maintain the course catalogue, semester offerings and account access.
+
+## Courses and semesters
+
+A catalogue course can be offered in several semesters and sections. Each offering has one responsible professor and a reusable student roster. A professor can teach several offerings, and a student can take several courses. New class sessions copy the offering roster; later membership changes preserve earlier records.
+
+Students can view their own history and request corrections. Professors can view a paginated course register and review attendance for sessions they own. Records survive refresh, sign-in and application restart.
 
 ## How attendance works
 
@@ -15,13 +21,13 @@ QR codes expire within five seconds. Once the server accepts a scan, the student
 
 ## Features
 
-- Single-use account invitations, passkey sign-in and administrator-assisted recovery.
-- Separate student, professor and administrator permissions.
-- Camera and image scanning, with a rotating classroom QR display.
-- Versioned campus boundaries that preserve the configuration used by each accepted scan.
-- Attendance review with recorded reasons and an audit trail.
-- Searchable session and student lists, session archiving and student deactivation.
-- PostgreSQL connection pooling, paginated records and a Docker deployment image.
+- Single-use account invitations (15 minutes to 72 hours), bulk CSV provisioning, passkey sign-in, multi-device enrolment with individual key revocation, and administrator-assisted recovery.
+- Separate student, professor (including co-instructors and teaching assistants) and administrator permissions, plus account deactivation across roles with last-administrator protection.
+- Camera and image scanning, fullscreen lecture-hall projector QR display with live verified-student counts and countdown timers.
+- Multi-zone versioned campus boundaries (circles and GeoJSON polygons) assignable per course offering or class session.
+- Audited attendance review, structured in-person accessibility/device fallback verification, explicit session cancellation, and a paginated administrator audit viewer.
+- Semester filters, course summaries, bounded course registers, bulk CSV roster import, formula-safe CSV exports, and student self-service personal-data export.
+- Course rosters, academic archive/restore, edit workflows, PostgreSQL connection pooling, trusted-proxy rate limiting, automated ephemeral cleanup, and opt-in OIDC SSO / IMS LTI 1.3 protocol adapters.
 
 ## Run locally
 
@@ -35,9 +41,11 @@ python -m venv .venv
 .\.venv\Scripts\python.exe app_v3.py run
 ```
 
-Open **http://localhost:5000/**. Run `demo` only once per fresh development database. It prints invitations for an administrator, professor and student; each invitation expires after 15 minutes. Existing installations can reuse their virtual environment and accounts.
+Open **http://localhost:5000/**. Run `demo` only once per fresh development database. It prints invitations for an administrator, professor and student; each invitation expires after 15 minutes by default. Existing installations can reuse their virtual environment and accounts, but schema-1/2/3 databases must be migrated offline before starting this version. See the [upgrade instructions](docs/RUN_V3.md#upgrade-an-existing-v3-database).
 
 The [local setup guide](docs/RUN_V3.md) covers registration, session management, database upgrades and troubleshooting. For phone access, use [trusted HTTPS](docs/HTTPS_SETUP.md). A plain HTTP address on your local network is not sufficient for mobile passkeys.
+
+Demo accounts start with no assigned courses. Use Administration to create a semester and course offering, assign the professor, then enrol the student once in that offering. Older standalone classes remain under Existing sessions.
 
 ## Deployment
 
@@ -62,4 +70,4 @@ Use synthetic accounts for evaluation. Before using real student records, the in
 - [Security and privacy](docs/SECURITY_REVIEW.md)
 - [Changelog](CHANGELOG.md)
 
-The current entry point is [app_v3.py](app_v3.py). The separate [app.py](app.py) retains the older single-check-in implementation and is not started by the deployment image. Its database initialization command is destructive; do not use it against existing data.
+The application entry point is [app_v3.py](app_v3.py). Hosted deployments run through [wsgi.py](wsgi.py) and Gunicorn.

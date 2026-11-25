@@ -1,8 +1,6 @@
 # Architecture
 
-The application uses a Flask API, a browser interface and either SQLite or PostgreSQL. [app_v3.py](../app_v3.py) creates the application and exposes its management commands. [wsgi.py](../wsgi.py) is the hosted entry point; [Gunicorn](../gunicorn.conf.py) runs it inside the deployment image.
-
-The older [app.py](../app.py) is a separate application. Its bearer-token check-in route is not registered in the current application.
+The application uses a Flask API, a browser interface and either SQLite or PostgreSQL. [app_v3.py](../app_v3.py) creates the application and exposes its management commands. [wsgi.py](../wsgi.py) is the hosted entry point; [Gunicorn](../gunicorn.conf.py) runs it inside the deployment image. Legacy bearer-token check-in routes are not registered in this application.
 
 ## Components
 
@@ -10,14 +8,27 @@ The older [app.py](../app.py) is a separate application. Its bearer-token check-
 |---|---|
 | [Authentication](../attendance/v3/auth.py) | Invitations, passkey registration and sign-in, login sessions and credential recovery |
 | [Checkpoint service](../attendance/v3/attendance.py) | QR redemption, verification attempts, checkpoint completion and attendance calculation |
-| [Management API](../attendance/v3/management.py) | Accounts, campus boundaries, sessions, enrolment, review and archiving |
+| [Academic management](../attendance/v3/academics.py) | Semesters, courses, offerings, rosters, summaries and registers |
+| [Management API](../attendance/v3/management.py) | Accounts, multi-zone boundaries, sessions, enrolment, review, cancellation, archiving and audit viewer |
+| [Bulk & export API](../attendance/v3/bulk_export.py) | Bulk CSV provisioning/enrolment, formula-safe CSV exports and self-service personal-data export |
+| [Protocol & retention helpers](../attendance/v3/adapters.py) | Opt-in OIDC SSO / IMS LTI 1.3 verification seams and configurable retention hooks |
 | [Timing helpers](../attendance/checkpoints.py) | Window boundaries, QR expiry and accepted-attempt deadlines |
-| [Geofence calculation](../attendance/geo.py) | Distance and uncertainty for a single location sample |
+| [Geofence calculation](../attendance/geo.py) | Unified circle and GeoJSON polygon distance/uncertainty evaluation for a single sample |
 | [Database layer](../attendance/v3/db.py) | Connections, transactions, read snapshots and schema management |
 | [PostgreSQL adapter](../attendance/v3/postgres.py) | Connection pools, parameter binding and transaction locks |
 | [Browser interface](../static/v3.js) | Role-specific controls, QR scanning, passkey prompts and results |
 
 The browser collects input and displays results. The server checks permissions, credential ownership, timing and location before recording attendance.
+
+## Academic structure
+
+Catalogue courses are offered in a semester and section, with one responsible professor per offering. Course enrolment records hold current membership; session enrolments retain the roster used for each class. Creating a course session copies the active roster in the same transaction. Class dates are validated against the semester date range and do not automatically open checkpoints.
+
+Administrators create semesters, catalogue courses and offerings and assign professors. Assigned professors and administrators manage offering rosters and new sessions. Students see their own records. After professor reassignment, future sessions use the new owner while existing sessions keep their original owner and permissions. A former professor can still reach their historical sessions but cannot manage the current offering roster.
+
+The [course interface](../static/courses.js) provides dashboard navigation and direct links. Course filters and selected sessions are stored in URLs, while records remain in the database. Returning to a URL always rechecks account permissions. Login expiry and checkpoint authentication are unchanged.
+
+Course summaries derive unresolved results using the same timing and review conditions as session attendance. Late is included in present. Incomplete records remain separate from reviewed absence; no official attendance percentage is calculated. Summary queries group a bounded page of offerings. Registers return at most 25 students and 10 class dates per request.
 
 ## Checkpoint flow
 
@@ -51,9 +62,9 @@ START alone remains incomplete. The application does not infer absence or miscon
 
 ## Storage and concurrency
 
-[SQLite](../attendance/v3/schema.sql) is the default local backend. Setting `ATTENDANCE_DATABASE_URL` selects [PostgreSQL](../attendance/v3/schema_postgres.sql). Both use schema version 2 and enforce one successful checkpoint per student/session/stage and one attendance record per student/session.
+[SQLite](../attendance/v3/schema.sql) is the default local backend. Setting `ATTENDANCE_DATABASE_URL` selects [PostgreSQL](../attendance/v3/schema_postgres.sql). Both use schema version 4 and enforce one cryptographic checkpoint per student/session/stage, separate audited in-person fallback evidence, and one attendance record per student/session.
 
-SQLite serializes writes with `BEGIN IMMEDIATE`. PostgreSQL uses a bounded connection pool per worker and transaction-scoped locks. Account and challenge locks protect authentication changes. Shared class locks allow different students to complete concurrently; management operations take exclusive class locks. Mutable state is read again after acquiring the relevant lock.
+SQLite serializes writes with `BEGIN IMMEDIATE`. PostgreSQL uses a bounded connection pool per worker and transaction-scoped advisory locks in canonical order (`user` sorted by ID -> `challenge` -> `academic:structure` -> `offering` -> `session`). Session creation, course enrolment and QR issuance take shared locks rather than stalling concurrent classes or students; administrative archive operations take exclusive structure locks. Mutable state is read again after acquiring the relevant lock. Dashboard and roster reads use consistent batched read-only snapshots.
 
 PostgreSQL supplies the server clock for hosted timing checks. Pool and lock failures produce retryable errors rather than automatic absence. Transactions are not automatically replayed.
 
@@ -61,20 +72,24 @@ Dashboard reads use consistent read-only snapshots. When a time-driven attendanc
 
 ## Boundary versions and privacy
 
-Administrators configure a circular campus boundary and an accuracy limit. Each accepted attempt keeps the boundary version in effect at acceptance, so an edit cannot change an in-progress result.
+Administrators configure named campus or building boundary zones using either a circle or a GeoJSON polygon, along with an accuracy limit. Offerings and sessions can inherit the default campus zone or select a specific zone. Each accepted attempt keeps the boundary version in effect at acceptance, so an edit cannot change an in-progress result.
 
-For distance `d`, reported accuracy `a` and radius `r`, `d + a <= r` is inside and `d - a > r` is outside. An uncertainty area that overlaps the edge requires review. Samples exceeding the accuracy limit are not accepted as confidently inside.
+For circles (`d + a <= r` inside, `d - a > r` outside) and polygons (inside with edge distance `>= a`, outside with edge distance `> a`), an uncertainty area overlapping the boundary edge requires review. Samples exceeding the accuracy limit are not accepted as confidently inside.
 
 Raw student coordinates are evaluated transiently. Stored records contain derived location outcomes, not movement history. Passkey storage contains public keys and credential metadata; biometric data and private keys remain outside the application.
 
 ## Record management
 
+Semesters, courses and offerings can be archived after descendant windows and live attempts end. Archived parents block new activity while retaining history and authorised review. Restoring a parent does not reopen old windows.
+
 Sessions can be archived after their acceptance windows and live attempts have ended. Archive retains attendance and review history; restore does not revive old tokens or attempts.
 
-Administrators can deactivate students with a recorded reason. Deactivation revokes access, invalidates invitations and cancels unfinished verification while preserving history. Reactivation requires a fresh sign-in. Permanent deletion and staff deactivation are not implemented.
+Administrators can deactivate student, professor or administrator accounts with a recorded reason (with self-deactivation and last-active-administrator protection). Deactivation revokes access, invalidates invitations and cancels unfinished verification while preserving history. Reactivation requires a fresh sign-in. Permanent deletion is not implemented.
+
+Existing schema-1/2/3 SQLite and schema-2/3 PostgreSQL databases require an offline migration. Unmapped sessions retain their IDs, owners and records under Existing sessions. Administrators can map an idle session to an offering with a matching professor and course membership for every enrolled student.
 
 ## Deployment boundaries
 
 Hosted startup requires PostgreSQL and an explicit HTTPS origin. Requests must match the configured host, and modifying requests must carry the expected origin. The image does not run migrations or seed users automatically.
 
-`/health` checks whether the app is responding. `/ready` also checks database access and schema compatibility. Both require the configured hostname. See [deployment](RUN_POSTGRES.md) for operational details and [security and privacy](SECURITY_REVIEW.md) for assurance limits.
+`/health` checks whether the app is responding. `/ready` also checks database access and schema compatibility. Both require the configured hostname unless an explicit probe hostname is allowlisted via `HEALTHCHECK_HOSTS`. See [deployment](RUN_POSTGRES.md) for operational details and [security and privacy](SECURITY_REVIEW.md) for assurance limits.

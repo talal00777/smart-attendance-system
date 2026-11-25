@@ -40,27 +40,42 @@ Run `demo` only once per fresh database. It creates `demo-admin`, `demo-professo
 
 The development server binds to loopback by default. Do not expose it directly to the internet. Phone access needs [trusted HTTPS](HTTPS_SETUP.md).
 
-## Register accounts and record attendance
+## Register accounts and set up courses
 
-1. Open separate browser profiles for the three roles, or sign out before switching accounts.
-2. In **Register your device**, enter the account's invitation and register a passkey. Device verification may use a fingerprint, face or PIN.
-3. As administrator, save a campus boundary with a label, centre coordinates, radius and maximum uncertainty. Use the location of the intended test area.
-4. As professor, create a class session, open **Manage session** and enrol `demo-student`.
-5. Choose a START duration, open the checkpoint and display its QR code.
-6. As student, select **Open camera** and scan the displayed code. After acceptance, finish device verification and the location request in under 60 seconds. START alone shows progress, not completed attendance.
-7. Close START when ready. Open END and repeat the scan. Both successful checkpoints produce `PRESENT` and `ON_TIME`.
+1. Register each role with its invitation, using separate browser profiles or signing out before switching accounts.
+2. As administrator, open **Administration** and save the campus boundary.
+3. Under **Academic setup**, create a semester with its name and date range.
+4. Create a catalogue course with a code such as `CS201` and its title.
+5. Under **Offer a course this semester**, select the semester, catalogue course, professor and section. Create the offering.
+6. Open **Course roster**, enter a provisioned student reference and click **Enrol in course**. New classes in this offering will include that student automatically.
+7. As professor, open **My teaching**, select the course and create a class session with its date and title. The date must fall within the semester. The roster is copied when the session is created.
+8. Open START, display its QR and let the enrolled student scan and verify. Close START when ready, then open END for the second checkpoint.
 
-END alone can produce `PRESENT` and `LATE` after START has closed and outstanding START attempts have resolved. Technical problems may require review. Students can request review; only authorised staff can save a correction with a reason.
+Students use **My courses** to open a course, view each class result and request review. Scanning also remains available directly on the student dashboard. The accepted-scan message identifies the class. Both successful checkpoints produce `PRESENT` and `ON_TIME`; END alone can produce `PRESENT` and `LATE` after START resolves. Technical problems can require review.
 
-**Close** stops new scans while accepted attempts keep their deadlines. **Cancel attempts** also prevents unfinished attempts from completing. A boundary edit applies to new attempts; existing attempts retain their original boundary version.
+A professor can open **Course attendance register** to compare records across classes. It pages students and class dates independently. The summaries show counts, not an official attendance percentage.
+
+Course withdrawal affects future class rosters and preserves earlier session enrolments. Re-enrolment does not silently add the student to already-created classes. For an explicit addition, use the session's enrolment control after adding the student to the course roster.
+
+Normal **Close** stops new scans without cancelling accepted attempts. **Cancel attempts** also prevents unfinished attempts from completing. Boundary edits apply to new attempts; existing attempts retain their saved version.
+
+## Existing sessions
+
+Classes created before course support remain under **Existing sessions**. Their records and ownership are unchanged. An administrator can use **Assign this existing session to a course** after closing its windows, waiting for attempts to finish, matching the professor and adding its students to the target course roster. Assignment preserves the session's original roster and results.
+
+The standalone session flow remains available for compatibility. Use a course offering for new semester teaching.
 
 ## Manage accounts and sessions
 
 Administrators use **Provision an account** to create additional users and invitations. Issue invitations shortly before registration. For an expired invitation or lost passkey, use **Credential recovery** after checking the person's identity. Recovery revokes the account's old credentials, login sessions and unfinished attempts.
 
-Administrators can deactivate or reactivate a student from **Student accounts**, with a reason. Deactivation blocks access and retains attendance history. Reactivation requires a new sign-in. Staff deactivation and permanent deletion are not available.
+Administrators can deactivate or reactivate student, professor or administrator accounts from **Accounts**, with a reason (self-deactivation and deactivating the last active administrator are blocked). Deactivation blocks access and retains attendance history. Reactivation requires a new sign-in. Permanent deletion is not available.
 
 Archive a session after its windows have closed and live attempts have finished. Archived sessions remain available through the session filters. Restoring a session does not reopen checkpoints or revive old tokens.
+
+Semesters and catalogue courses can be archived or restored from Administration. Assigned professors can archive their course offering. All descendant windows and live attempts must finish first. Archive retains history and blocks new course activity. Restore each archived ancestor before starting new classes.
+
+An administrator can change the professor assigned to an offering. New sessions use the replacement professor; existing sessions retain their original owner.
 
 ## Console provisioning and recovery
 
@@ -87,7 +102,7 @@ Stop the backend using the database before upgrading. For the default local data
 .\.venv\Scripts\python.exe app_v3.py run
 ```
 
-Migration upgrades schema 1 to 2 in a transaction and creates a SQLite backup beside the selected database. Running it on schema 2 makes no changes. Backups contain account and attendance data and should remain private.
+Migration upgrades schema 1, 2 or 3 to 4 in a transaction and creates a SQLite backup beside the selected database. Running it on schema 4 makes no changes. Backups contain account and attendance data and should remain private.
 
 For another database, set `ATTENDANCE_V3_DATABASE` to its exact path before running the command. Preserve the matching `ATTENDANCE_ORIGIN` when restarting, because passkeys belong to that hostname. Do not use the legacy entry point for this upgrade.
 
@@ -116,7 +131,7 @@ Open the exact URL configured in `ATTENDANCE_ORIGIN`. With the defaults, `http:/
 
 ### Passkey timeout or cancellation
 
-?The operation either timed out or was not allowed? is a general browser error. It does not mean a fingerprint was rejected. Check the operation and elapsed time shown by the interface, use the current HTTPS address and keep the tab in the foreground. Complete any device passkey-provider setup before retrying.
+"The operation either timed out or was not allowed" is a general browser error. It does not mean a biometric prompt was rejected. Check the operation and elapsed time shown by the interface, use the current HTTPS address and keep the tab in the foreground. Complete any device passkey-provider setup before retrying.
 
 An unused, unexpired invitation can be retried. A successful registration requires sign-in with that credential; do not repeatedly recover an account just because a device prompt appeared.
 

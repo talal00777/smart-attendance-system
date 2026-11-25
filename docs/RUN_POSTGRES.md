@@ -32,7 +32,12 @@ Configure these privately in the hosting service or deployment environment:
 | `ATTENDANCE_DB_POOL_TIMEOUT` | Connection acquisition timeout in seconds; defaults to `1` |
 | `ATTENDANCE_DB_LOCK_TIMEOUT_MS` | Database lock timeout; defaults to `1000` |
 | `ATTENDANCE_DB_STATEMENT_TIMEOUT_MS` | Statement timeout; defaults to `5000` |
-| `TRUSTED_PROXY_IPS` | Explicit trusted upstream addresses; empty by default |
+| `TRUSTED_PROXY_IPS` | Explicit trusted upstream proxy IPs/CIDRs used to extract client IP from `X-Forwarded-For`; empty by default |
+| `HEALTHCHECK_HOSTS` | Optional comma-separated probe hostnames allowed narrowly on `GET /health` and `GET /ready` only (for example `healthcheck.railway.app`); empty by default |
+| `ATTENDANCE_INVITATION_TTL` | Default single-use invitation lifetime in seconds (`60..259200`); defaults to `900` |
+| `ATTENDANCE_AUTH_RATE_LIMIT` | Per-minute public authentication limit per client IP; defaults to `120` |
+| `ATTENDANCE_TELEMETRY_LOG` | Emit privacy-safe JSON route/status/latency lines to stderr (`1` in production by default; never logs IDs, tokens or coordinates) |
+| `ATTENDANCE_AUTO_PRUNE_INTERVAL` | Opportunistic ephemeral cleanup interval in seconds; defaults to `300` (`0` disables) |
 
 Keep the database on a private network and use verified TLS for remote database connections. Do not put a database URI containing credentials in source code, screenshots or command arguments.
 
@@ -46,7 +51,7 @@ With the environment configured, run this command inside the application contain
 python app_v3.py init-db
 ```
 
-It creates schema version 2 in an empty compatible schema and preserves an existing current application database. It refuses incompatible schemas rather than overwriting tables. Future schema upgrades need a planned migration; `init-db` is not a general migration command.
+It creates schema version 4 in an empty compatible schema and preserves an existing current application database. It refuses incompatible schemas rather than overwriting tables. Future schema upgrades need a planned migration; `init-db` is not a general migration command.
 
 Create the first administrator from a trusted operator shell:
 
@@ -65,15 +70,31 @@ Open these paths on the configured public origin:
 - `/health` returns application liveness without querying the database.
 - `/ready` checks database access and schema version, returning 503 if unavailable or incompatible.
 
-Both endpoints enforce the configured hostname. A platform probe that sends another Host header will receive `INVALID_HOST`; configure a compatible probe or add narrowly scoped support before enabling it. Do not weaken host checks for the rest of the application. In particular, Railway's automatic probe uses `healthcheck.railway.app`, which the current application does not accept. For an initial test deployment, leave that platform setting unset and check readiness through the public origin.
+Both endpoints enforce the configured hostname unless an explicit probe hostname is listed in `HEALTHCHECK_HOSTS` (narrowly scoped to `GET /health` and `GET /ready` only; all other routes strictly enforce `ATTENDANCE_ORIGIN`). For Railway's automatic probe, set `HEALTHCHECK_HOSTS=healthcheck.railway.app` if you want platform health checks enabled.
 
 Set the service's target port to the same value as `PORT`. Use a stable HTTPS domain before registering passkeys. Database copying does not make credentials registered for another hostname valid on the new one; arrange controlled re-registration or recovery.
 
 A successful readiness response confirms database connectivity and schema compatibility, not classroom capacity or an institutional security review.
 
+## Upgrade an existing PostgreSQL installation
+
+This version requires schema 4. Before upgrading a schema-2 or schema-3 installation, take a PostgreSQL backup and verify that it can be restored. Stop application activity and use a maintenance window; old code must not continue writing while the migration runs.
+
+Run the new image's management command against the intended database:
+
+```bash
+python app_v3.py migrate-db
+```
+
+The migration creates the academic and pilot tables and adds nullable/defaulted columns in one transaction. It preserves account IDs, credentials, attendance and audit history. Repeating the command on schema 4 makes no changes. Existing sessions remain unmapped until an administrator assigns them.
+
+Start the new application only after migration succeeds, then check `/ready`, sign-in and historical attendance before creating courses. Keep the backup until those checks pass. A rollback requires the matching database backup and application version; redeploying older code alone is insufficient.
+
+Do not replace the regular pre-deploy initialization command with an unattended migration on a running installation. Perform the first upgrade as a separate maintenance operation.
+
 ## Import an existing SQLite database
 
-The importer accepts a v3 SQLite database at schema version 2 and an empty PostgreSQL destination. First:
+The importer accepts a v3 SQLite database at schema version 4 and an empty PostgreSQL destination. First:
 
 1. Stop both source and destination applications.
 2. Keep a verified backup of the source.

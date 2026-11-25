@@ -42,9 +42,15 @@ Do not put sensitive location or biometric details in free-text review notes. Th
 
 Students can view their permitted records and request review, but cannot change confirmed attendance. Assigned professors and administrators manage sessions and reviews within their permissions. Account provisioning, student deactivation and boundary management require administrator access. Changes are checked on the server and recorded where applicable.
 
-Hosted use requires HTTPS and the configured application hostname. Modifying requests also require the expected origin. Browser resources are served locally, and response headers restrict framing, referrers and resource loading. A publicly accessible login page does not grant access to protected records.
+Hosted use requires HTTPS and the configured application hostname, emits HSTS (`Strict-Transport-Security`), and requires the expected origin on modifying requests. Client IP extraction for rate limiting honours `X-Forwarded-For` only when the immediate peer matches explicitly configured `TRUSTED_PROXY_IPS`, paired with per-account and per-invitation limits. Platform probe hosts may optionally be allowlisted via `HEALTHCHECK_HOSTS` narrowly for `GET /health` and `GET /ready` only. Browser resources are served locally, and response headers restrict framing, referrers and resource loading.
 
-Keep the database private and give repository, hosting and operator access only to authorised maintainers. The older bearer-token application is separate and must not be exposed as an alternative check-in route for this deployment.
+Administrators can deactivate accounts across all roles (with last-active-administrator and self-deactivation protection), inspect per-user credential metadata, revoke individual passkeys, and issue additional-device invitations after identity verification. CSV exports neutralise spreadsheet formula characters (`=`, `+`, `-`, `@`). Keep the database private and give repository, hosting and operator access only to authorised maintainers.
+
+## Course boundaries
+
+Course and semester lists, summaries, registers and direct session links are checked on the server. Students see their own records; professors manage assigned offerings and sessions they own. Offering reassignment changes future session ownership without transferring historical access automatically.
+
+Course withdrawal preserves earlier session enrolments and history. It is not account deactivation: administrators use deactivation to revoke access across the application. Academic archive blocks new activity while preserving authorised review. An archive is rejected while descendant windows or attempts are live.
 
 ## Before institutional use
 
