@@ -2,6 +2,7 @@
   "name": "smart-attendance-browser-assets",
   "version": "0.1.0",
   "private": true,
+  "type": "module",
   "description": "Locally served camera QR scanner for the attendance prototype",
   "dependencies": {
     "qr-scanner": ">=1.4 <2"

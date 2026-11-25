@@ -31,7 +31,6 @@ Thumbs.db
 !/.gitignore
 !/.dockerignore
 !/Dockerfile
-!/app.py
 !/app_v3.py
 !/wsgi.py
 !/gunicorn.conf.py
