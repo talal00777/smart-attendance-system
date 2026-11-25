@@ -98,7 +98,7 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
       const card = el('article', undefined, 'card');
       card.append(el('span', o.semester_label, 'step'), el('h3', `${o.code} · ${o.title}`),
         el('p', `Section ${o.section} · ${o.professor_name}${o.boundary_zone && o.boundary_zone !== 'campus' ? ' · Zone: ' + o.boundary_zone : ''}`));
-      card.append(el('p', `${o.summary.sessions} classes | ${o.summary.present} present records | ${o.summary.pending} pending review`, 'hint'));
+      card.append(el('p', `${o.summary.sessions} classes | ${o.summary.present} present records | ${o.summary.pending} pending review`));
       if (o.archived) card.append(el('span', 'Archived', 'badge'));
       card.append(action('Open course', () => navigate({ view: 'course', offering: o.id })));
       cards.append(card);
@@ -115,7 +115,7 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
     const counts = el('div', undefined, 'course-counts');
     const labels = { sessions: 'Classes', present: 'Present', late: 'Late (included in present)', absent: 'Reviewed absent', pending: 'Pending review', incomplete: 'Incomplete', open_reviews: 'Open review requests' };
     for (const [key, label] of Object.entries(labels)) counts.append(el('span', `${label}: ${o.summary[key]}`, 'badge'));
-    root.append(counts, el('p', user.role === 'student' ? 'These are your records for this course.' : `Counts cover student records in sessions you can manage.${o.active_students !== undefined ? ` Active students: ${o.active_students}.` : ''}`, 'hint'));
+    root.append(counts, el('p', user.role === 'student' ? 'These are your records for this course.' : `Counts cover student records in sessions you can manage.${o.active_students !== undefined ? ` Active students: ${o.active_students}.` : ''}`));
     if (o.archived) root.append(el('p', 'Archived course or semester. History and authorised review remain available.'));
     if (o.can_administer) {
       root.append(action(o.archived_at ? 'Restore offering' : 'Archive offering', async () => {
@@ -198,7 +198,7 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
           }, 'quiet'));
           teamList.append(row);
         }
-        if (!res.instructors.length) teamList.append(el('p', 'No co-instructors or TAs assigned.', 'hint'));
+        if (!res.instructors.length) teamList.append(el('p', 'No co-instructors or TAs assigned.'));
       }
       teamPanel.addEventListener('toggle', () => { if (teamPanel.open) loadTeam().catch(e => notice(e.message, true)); });
       const editOffer = el('details'); editOffer.append(el('summary', 'Edit section or boundary zone')); root.append(editOffer);

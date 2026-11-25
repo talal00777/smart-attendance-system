@@ -287,7 +287,7 @@ async function loadMyCredentials() {
     row.append(el('span', `${title} — ${meta}`));
     box.append(row);
   }
-  if (!credentials.length) box.append(el('p', 'No registered passkeys found.', 'hint'));
+  if (!credentials.length) box.append(el('p', 'No registered passkeys found.'));
 }
 $('#account-privacy-panel')?.addEventListener('toggle', () => {
   if ($('#account-privacy-panel').open) loadMyCredentials().catch(e => notice(e.message, true));
@@ -370,6 +370,7 @@ async function loadAdmin(reloadBoundary = true) {
     if (boundary) {
       $('#boundary-form').elements.zone_key.value = boundary.zone_key || 'campus';
       $('#boundary-shape').value = boundary.shape || 'circle';
+      if ($('#boundary-advanced')) $('#boundary-advanced').open = boundary.shape === 'polygon' || Boolean(boundary.zone_key && boundary.zone_key !== 'campus');
       toggleBoundaryShape();
       for (const key of ['label', 'latitude', 'longitude', 'radius_m', 'accuracy_limit_m']) $('#boundary-form').elements[key].value = boundary[key];
       if (boundary.polygon) $('#boundary-polygon').value = JSON.stringify(boundary.polygon);
@@ -486,7 +487,7 @@ async function renderStudents() {
           }, 'danger'));
           credBox.append(item);
         }
-        if (!credentials.length) credBox.append(el('p', 'No passkeys registered.', 'hint'));
+        if (!credentials.length) credBox.append(el('p', 'No passkeys registered.'));
       } catch (e) { notice(e.message, true); }
     });
     row.append(credPanel);
@@ -500,7 +501,7 @@ function setupAuditViewer() {
   if ($('#audit-panel')) return;
   const panel = el('article', undefined, 'card'); panel.id = 'audit-panel';
   panel.append(el('h2', 'Audit log & integration status'));
-  const intStatus = el('p', '', 'hint'); intStatus.id = 'integrations-status';
+  const intStatus = el('p', ''); intStatus.id = 'integrations-status';
   const form = el('form', undefined, 'form-row');
   const actionInput = el('input'); actionInput.id = 'audit-action'; actionInput.placeholder = 'Exact action (e.g. ATTENDANCE_REVIEWED)';
   const searchInput = el('input'); searchInput.id = 'audit-search'; searchInput.type = 'search'; searchInput.placeholder = 'Search details or target';
@@ -533,7 +534,7 @@ function setupAuditViewer() {
     }
     const wrap = el('div', undefined, 'table-wrap'); wrap.append(table);
     box.append(wrap);
-    if (!res.audit.length) box.append(el('p', 'No audit entries match this filter.', 'hint'));
+    if (!res.audit.length) box.append(el('p', 'No audit entries match this filter.'));
     box.append(pageControls(res.page, loadAudit, 'audit entries'));
   }
   form.addEventListener('submit', e => { e.preventDefault(); loadAudit(0).catch(err => notice(err.message, true)); });
