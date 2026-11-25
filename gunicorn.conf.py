@@ -13,6 +13,7 @@ max_requests_jitter = 1000
 preload_app = False
 accesslog = None  # Keep account and attempt URLs out of access logs.
 errorlog = '-'
+control_socket_disable = True
 forwarded_allow_ips = os.environ.get('TRUSTED_PROXY_IPS', '')
 
 

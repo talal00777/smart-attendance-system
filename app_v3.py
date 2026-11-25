@@ -32,6 +32,18 @@ def _parse_hosts(raw):
     return {item.strip().lower() for item in str(raw).split(',') if item.strip()}
 
 
+def _healthcheck_host_allowed(host, allowed):
+    if not allowed or not host:
+        return False
+    if host in allowed:
+        return True
+    try:
+        hostname = (urlsplit('http://' + host).hostname or '').lower()
+    except ValueError:
+        return False
+    return bool(hostname) and hostname in allowed
+
+
 def create_app(test_config=None):
     app = Flask(__name__)
     default_env = os.environ.get('ATTENDANCE_ENV', 'development')
@@ -50,8 +62,8 @@ def create_app(test_config=None):
         ENVIRONMENT=default_env,
         DB_POOL_MAX=int(os.environ.get('ATTENDANCE_DB_POOL_MAX', '8')),
         DB_POOL_MAX_WAITING=int(os.environ.get('ATTENDANCE_DB_POOL_MAX_WAITING', '64')),
-        DB_POOL_TIMEOUT=float(os.environ.get('ATTENDANCE_DB_POOL_TIMEOUT', '1')),
-        DB_LOCK_TIMEOUT_MS=int(os.environ.get('ATTENDANCE_DB_LOCK_TIMEOUT_MS', '1000')),
+        DB_POOL_TIMEOUT=float(os.environ.get('ATTENDANCE_DB_POOL_TIMEOUT', '2')),
+        DB_LOCK_TIMEOUT_MS=int(os.environ.get('ATTENDANCE_DB_LOCK_TIMEOUT_MS', '2000')),
         DB_STATEMENT_TIMEOUT_MS=int(os.environ.get('ATTENDANCE_DB_STATEMENT_TIMEOUT_MS', '5000')),
         DB_SCHEMA=os.environ.get('ATTENDANCE_DB_SCHEMA', 'public'),
         TRUSTED_PROXY_IPS=os.environ.get('TRUSTED_PROXY_IPS', ''),
@@ -127,7 +139,7 @@ def create_app(test_config=None):
         host = (request.host or '').lower()
         is_health_probe = request.method == 'GET' and request.path in ('/health', '/ready')
         if host != origin.netloc.lower():
-            if not (is_health_probe and host in app.config['ALLOWED_HEALTHCHECK_HOSTS']):
+            if not (is_health_probe and _healthcheck_host_allowed(host, app.config['ALLOWED_HEALTHCHECK_HOSTS'])):
                 raise ApiError('Use the configured application origin.', 400, 'INVALID_HOST')
         if request.method not in ('GET', 'HEAD', 'OPTIONS') and request.headers.get('Origin') != app.config['ORIGIN']:
             raise ApiError('Request origin is not permitted.', 403, 'INVALID_ORIGIN')

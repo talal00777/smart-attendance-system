@@ -7,7 +7,7 @@ import { createAcademicWorkspace } from './courses.js';
 const $ = (selector) => document.querySelector(selector);
 let academic = null, courseContext = null, courseFilter = null;
 let me = null, sessions = [], scanner = null, processing = false, selected = null;
-let qrTimer = null, qrGeneration = 0, lastAttempt = null, lastSubmission = null, lastServerTime = 0;
+let qrTimer = null, qrGeneration = 0, lastAttempt = null, pendingAttempt = null, lastSubmission = null, lastServerTime = 0;
 let qrExpiryTimer = null, qrRequest = null, qrCountdownTimer = null, qrLiveTimer = null;
 let noticeTimer = null;
 let managedStudents = [];
@@ -128,7 +128,9 @@ async function deviceVerify(options, registration = false) {
       ? await navigator.credentials.create({ publicKey: publicKey(options) })
       : await navigator.credentials.get({ publicKey: publicKey(options) });
   } catch (error) {
-    throw new Error(passkeyFailure(error, registration, performance.now() - started, options.timeout || 60000));
+    const wrapped = new Error(passkeyFailure(error, registration, performance.now() - started, options.timeout || 60000));
+    wrapped.passkeyErrorName = error?.name || '';
+    throw wrapped;
   }
   return credentialJSON(credential);
 }
@@ -158,7 +160,7 @@ bind('#register-form', async form => {
   form.reset(); notice('Passkey registered. Your device verification stays on your device.'); await boot();
 });
 $('#logout').addEventListener('click', async () => {
-  try { await api('/auth/logout', {}); stopCamera(); hideQR(); location.reload(); }
+  try { await api('/auth/logout', {}); clearPendingAttempt(); stopCamera(); hideQR(); location.reload(); }
   catch (error) { notice(error.message, true); }
 });
 
@@ -202,12 +204,18 @@ function attendanceLabel(result) {
   if (result.checkpoints.includes('START')) return 'Start verified · end verification required';
   return 'No checkpoint verified yet';
 }
+function clearPendingAttempt() {
+  pendingAttempt = null;
+  const cont = $('#continue-verify'); if (cont) cont.hidden = true;
+  const cancel = $('#cancel-attempt'); if (cancel) cancel.hidden = true;
+}
 async function submitCompletion(submission) {
   $('#attempt-status').textContent = 'Confirming checkpoint…';
   const result = await api(`/attempts/${submission.attemptId}/complete`, {
     credential: submission.credential, location: submission.location,
   });
   lastSubmission = null;
+  clearPendingAttempt();
   $('#retry-submit').hidden = true;
   const message = checkpointLocationFeedback(result.message, result.state, submission.reportedAccuracy);
   notice(message || attendanceLabel(result.attendance), Boolean(message), Boolean(message));
@@ -216,42 +224,94 @@ async function submitCompletion(submission) {
   if (academic) await academic.start();
   else await refresh();
 }
+async function finishWithCredential(attempt, credential) {
+  let reportedAccuracy, reachingComplete = false;
+  try {
+    const location = await locationSample();
+    reportedAccuracy = location.accuracy_m;
+    lastSubmission = { attemptId: attempt.attempt_id, credential, location, reportedAccuracy, deadline: attempt.deadline };
+    reachingComplete = true;
+    await submitCompletion(lastSubmission);
+  } catch (error) {
+    await handleAttemptError(error, attempt, false, reachingComplete, reportedAccuracy);
+  }
+}
+async function handleAttemptError(error, attempt, allowGestureRetry, reachingComplete = false, reportedAccuracy = undefined) {
+  const message = checkpointLocationFeedback(error.message, error.state, reportedAccuracy);
+  const canRetryGesture = allowGestureRetry && attempt && error.passkeyErrorName === 'NotAllowedError'
+    && performance.now() < attempt._localDeadlineMs;
+  if (canRetryGesture) {
+    pendingAttempt = attempt;
+    notice(message, true);
+    $('#attempt-status').textContent = `${message} Your scan is still accepted under the original 60-second limit — tap Continue passkey verification to prompt your device again, or cancel to record it for review.`;
+    $('#continue-verify').hidden = false; $('#cancel-attempt').hidden = false;
+    reveal('#attempt-status');
+    return;
+  }
+  clearPendingAttempt();
+  const retryable = reachingComplete && (!error.status || error.status === 429 || error.status >= 500);
+  notice(message, true);
+  if (retryable && lastSubmission) {
+    $('#attempt-status').textContent = `${message} Your accepted scan is still open — click Retry verification submission or Check submitted result before the 60-second limit.`;
+    $('#retry-submit').hidden = false; $('#retry-result').hidden = false;
+  } else {
+    lastSubmission = null; $('#retry-submit').hidden = true;
+    $('#attempt-status').textContent = `${message} Verification incomplete. Rescan an open checkpoint or request review.`;
+    if (lastAttempt) {
+      $('#retry-result').hidden = false;
+      try { await api(`/attempts/${lastAttempt}/failure`, {}); } catch { /* Result lookup handles an uncertain network response. */ }
+    }
+  }
+  reveal('#attempt-status');
+}
 async function verifyCheckpoint(payload) {
   if (processing) return;
-  let reportedAccuracy, reachingComplete = false;
-  processing = true; lastAttempt = null; lastSubmission = null; stopCamera();
+  let attempt = null;
+  processing = true; lastAttempt = null; lastSubmission = null; clearPendingAttempt(); stopCamera();
   $('#retry-result').hidden = true; $('#retry-submit').hidden = true;
   try {
     if (!payload.startsWith('SAT3:')) throw new Error('This is not an attendance QR.');
     $('#attempt-status').textContent = 'Submitting scan…';
-    const attempt = await api('/attempts', { qr: payload });
+    attempt = await api('/attempts', { qr: payload });
+    const remainingMs = Number.isFinite(attempt.deadline) && Number.isFinite(attempt.server_time)
+      ? Math.max(0, (attempt.deadline - attempt.server_time) * 1000) : 60000;
+    attempt._localDeadlineMs = performance.now() + remainingMs;
     lastAttempt = attempt.attempt_id;
     $('#attempt-status').textContent = `${attempt.session_title} | ${attempt.stage} scan accepted. Complete device and location verification now (under 60 seconds).`;
     reveal('#attempt-status');
     const credential = await deviceVerify(attempt.options);
-    const location = await locationSample();
-    reportedAccuracy = location.accuracy_m;
-    lastSubmission = { attemptId: lastAttempt, credential, location, reportedAccuracy, deadline: attempt.deadline };
-    reachingComplete = true;
-    await submitCompletion(lastSubmission);
+    await finishWithCredential(attempt, credential);
   } catch (error) {
-    const retryable = reachingComplete && (!error.status || error.status === 429 || error.status >= 500);
-    const message = checkpointLocationFeedback(error.message, error.state, reportedAccuracy);
-    notice(message, true);
-    if (retryable && lastSubmission) {
-      $('#attempt-status').textContent = `${message} Your accepted scan is still open — click Retry verification submission or Check submitted result before the 60-second limit.`;
-      $('#retry-submit').hidden = false; $('#retry-result').hidden = false;
-    } else {
-      lastSubmission = null; $('#retry-submit').hidden = true;
-      $('#attempt-status').textContent = `${message} Verification incomplete. Rescan an open checkpoint or request review.`;
-      if (lastAttempt) {
-        $('#retry-result').hidden = false;
-        try { await api(`/attempts/${lastAttempt}/failure`, {}); } catch { /* Result lookup handles an uncertain network response. */ }
-      }
-    }
-    reveal('#attempt-status');
+    await handleAttemptError(error, attempt, true, false, undefined);
   } finally { processing = false; }
 }
+$('#continue-verify')?.addEventListener('click', async () => {
+  if (!pendingAttempt || processing) return;
+  const attempt = pendingAttempt;
+  processing = true; $('#continue-verify').disabled = true;
+  try {
+    // Invoke navigator.credentials.get() synchronously inside this user tap (no prior await) for Safari/WebKit compatibility.
+    const credential = await deviceVerify(attempt.options);
+    clearPendingAttempt();
+    await finishWithCredential(attempt, credential);
+  } catch (error) {
+    await handleAttemptError(error, attempt, true, false, undefined);
+  } finally { processing = false; $('#continue-verify').disabled = false; }
+});
+$('#cancel-attempt')?.addEventListener('click', async () => {
+  if (!pendingAttempt || processing) return;
+  const attemptId = pendingAttempt.attempt_id;
+  processing = true; clearPendingAttempt();
+  try {
+    await api(`/attempts/${attemptId}/failure`, {});
+    notice('Verification cancelled and recorded for review. No absence was created.', true);
+    $('#attempt-status').textContent = 'Verification cancelled and recorded for review. Rescan an open checkpoint or request review.';
+    $('#retry-result').hidden = false;
+    if (academic) await academic.start();
+    else await refresh();
+  } catch (error) { notice(error.message, true); }
+  finally { processing = false; }
+});
 $('#retry-submit').addEventListener('click', async () => {
   if (!lastSubmission || processing) return;
   processing = true; $('#retry-submit').disabled = true;

@@ -29,8 +29,8 @@ Configure these privately in the hosting service or deployment environment:
 | `WEB_THREADS` | Threads per worker; defaults to `4` |
 | `ATTENDANCE_DB_POOL_MAX` | Maximum connections per worker; defaults to `8` |
 | `ATTENDANCE_DB_POOL_MAX_WAITING` | Maximum queued pool requests; defaults to `64` |
-| `ATTENDANCE_DB_POOL_TIMEOUT` | Connection acquisition timeout in seconds; defaults to `1` |
-| `ATTENDANCE_DB_LOCK_TIMEOUT_MS` | Database lock timeout; defaults to `1000` |
+| `ATTENDANCE_DB_POOL_TIMEOUT` | Connection acquisition timeout in seconds; defaults to `2` |
+| `ATTENDANCE_DB_LOCK_TIMEOUT_MS` | Database lock timeout; defaults to `2000` |
 | `ATTENDANCE_DB_STATEMENT_TIMEOUT_MS` | Statement timeout; defaults to `5000` |
 | `TRUSTED_PROXY_IPS` | Explicit trusted upstream proxy IPs/CIDRs used to extract client IP from `X-Forwarded-For`; empty by default |
 | `HEALTHCHECK_HOSTS` | Optional comma-separated probe hostnames allowed narrowly on `GET /health` and `GET /ready` only (for example `healthcheck.railway.app`); empty by default |
@@ -70,7 +70,11 @@ Open these paths on the configured public origin:
 - `/health` returns application liveness without querying the database.
 - `/ready` checks database access and schema version, returning 503 if unavailable or incompatible.
 
-Both endpoints enforce the configured hostname unless an explicit probe hostname is listed in `HEALTHCHECK_HOSTS` (narrowly scoped to `GET /health` and `GET /ready` only; all other routes strictly enforce `ATTENDANCE_ORIGIN`). For Railway's automatic probe, set `HEALTHCHECK_HOSTS=healthcheck.railway.app` if you want platform health checks enabled.
+Both endpoints enforce the configured hostname unless an explicit probe hostname is listed in `HEALTHCHECK_HOSTS` (narrowly scoped to `GET /health` and `GET /ready` only; all other routes strictly enforce `ATTENDANCE_ORIGIN`). For Railway's automatic probe, set `HEALTHCHECK_HOSTS=healthcheck.railway.app` and configure the platform Healthcheck Path to `/ready`.
+
+Leave `TRUSTED_PROXY_IPS` empty unless you know the exact upstream proxy CIDR(s); never configure wide open ranges that allow arbitrary `X-Forwarded-For` spoofing. For multi-student campus deployments behind a shared Wi-Fi NAT, pin `TRUSTED_PROXY_IPS` to the platform proxy CIDR and review `ATTENDANCE_AUTH_RATE_LIMIT` alongside the per-account rate limits.
+
+To run an isolated staging service inside a single hosting project without touching an existing `public` schema, either attach a separate PostgreSQL service or create an empty schema (`CREATE SCHEMA pilot_staging;`) and set `ATTENDANCE_DB_SCHEMA=pilot_staging` before running `python app_v3.py init-db`.
 
 Set the service's target port to the same value as `PORT`. Use a stable HTTPS domain before registering passkeys. Database copying does not make credentials registered for another hostname valid on the new one; arrange controlled re-registration or recovery.
 

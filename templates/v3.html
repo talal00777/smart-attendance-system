@@ -31,7 +31,7 @@
       <h2>Verify a checkpoint</h2><p>Scan the current classroom QR. Once accepted, complete device and location verification in under one minute.</p>
       <div class="actions"><button id="camera">Open camera</button><button id="stop-camera" class="quiet" hidden>Stop camera</button><label class="file-button">Scan QR image<input id="qr-file" type="file" accept="image/*"></label></div>
       <video id="camera-view" muted playsinline hidden></video>
-      <p id="attempt-status" aria-live="polite"></p><div class="actions"><button id="retry-submit" hidden>Retry verification submission</button><button id="retry-result" class="quiet" hidden>Check submitted result</button></div>
+      <p id="attempt-status" aria-live="polite"></p><div class="actions"><button id="continue-verify" hidden>Continue passkey verification</button><button id="cancel-attempt" class="quiet" hidden>Cancel &amp; record for review</button><button id="retry-submit" hidden>Retry verification submission</button><button id="retry-result" class="quiet" hidden>Check submitted result</button></div>
       <details><summary>Use a decoded QR payload</summary><form id="payload-form"><label>Current QR payload<input id="qr-payload" name="qr" autocomplete="off" required placeholder="SAT3:…"></label><button>Verify checkpoint</button></form><p class="hint">The same server expiry, passkey and location checks apply.</p></details>
     </div>
     <section id="professor-tools" class="card" hidden><h2>Create a class session</h2><form id="session-form" class="form-row"><label>Class title<input name="title" required maxlength="120"></label><label id="professor-field" hidden>Professor<select name="professor_id" id="professor-select"></select></label><button>Create session</button></form></section>
