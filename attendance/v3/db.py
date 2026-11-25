@@ -5,6 +5,8 @@ import uuid
 
 from flask import current_app, g
 
+SCHEMA_VERSION = 4
+
 
 def get_db():
     if 'v3_db' not in g:
@@ -65,7 +67,7 @@ def read_snapshot():
 
 
 @contextmanager
-def transaction():
+def transaction(extra_users=()):
     db = get_db()
     if is_postgres(db):
         db.execute('BEGIN ISOLATION LEVEL READ COMMITTED')
@@ -76,11 +78,15 @@ def transaction():
         if is_postgres(db):
             db.execute("SELECT set_config('lock_timeout', ?, true)", (str(current_app.config['DB_LOCK_TIMEOUT_MS']),))
             db.execute("SELECT set_config('statement_timeout', ?, true)", (str(current_app.config['DB_STATEMENT_TIMEOUT_MS']),))
-        # Recheck after acquiring the write lock: a deactivation may have
-        # committed after require_user read the request's login context.
+        # Lock all involved user accounts in canonical ID order to prevent AB-BA
+        # deadlocks, then recheck the caller's active login context.
+        user_ids = {uid for uid in extra_users if uid}
+        if getattr(g, 'user', None) is not None:
+            user_ids.add(g.user['id'])
+        for uid in sorted(user_ids):
+            lock_resource(db, 'user', uid)
         if getattr(g, 'user', None) is not None:
             from .common import ApiError, now
-            lock_resource(db, 'user', g.user['id'])
             valid = db.execute('''SELECT 1 FROM users u JOIN login_sessions s ON s.user_id=u.id
                 WHERE u.id=? AND u.active=1 AND s.hash=? AND s.expires_at>?''',
                 (g.user['id'], g.user['login_hash'], now())).fetchone()
@@ -93,6 +99,18 @@ def transaction():
         raise
 
 
+def ensure_performance_indexes(db):
+    for statement in (
+        'CREATE INDEX IF NOT EXISTS attempt_window ON attempts(window_id,status)',
+        'CREATE INDEX IF NOT EXISTS review_session_open ON review_requests(session_id,open)',
+        'CREATE INDEX IF NOT EXISTS qr_expires ON qr_tokens(expires_at)',
+        'CREATE INDEX IF NOT EXISTS challenge_expires ON auth_challenges(expires_at)',
+        'CREATE INDEX IF NOT EXISTS rate_started ON rate_limits(started_at)',
+        'CREATE INDEX IF NOT EXISTS boundary_zone_order ON boundaries(zone_key,created_at DESC)',
+    ):
+        db.execute(statement)
+
+
 def initialize():
     if current_app.config.get('DATABASE_URL'):
         initialize_postgres()
@@ -103,16 +121,47 @@ def initialize():
     tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if tables and 'v3_metadata' not in tables:
         raise ValueError('Refusing to initialise v3 in a non-v3 database. Select a separate empty database.')
-    if 'v3_metadata' in tables and db.execute('SELECT version FROM v3_metadata').fetchone()[0] != 2:
+    if 'v3_metadata' in tables and db.execute('SELECT version FROM v3_metadata').fetchone()[0] != SCHEMA_VERSION:
         raise ValueError('Schema migration required. Stop the backend and run migrate-db before restarting.')
     db.executescript(Path(__file__).with_name('schema.sql').read_text(encoding='utf-8'))
     db.execute('PRAGMA journal_mode=WAL')
 
 
+def add_course_schema(db):
+    # Execute statements individually so SQLite keeps DDL in the migration transaction.
+    script = Path(__file__).with_name('schema_courses.sql').read_text(encoding='utf-8')
+    for statement in script.split(';'):
+        if statement.strip():
+            db.execute(statement)
+    db.execute('ALTER TABLE class_sessions ADD COLUMN offering_id TEXT REFERENCES course_offerings(id)')
+    db.execute('ALTER TABLE class_sessions ADD COLUMN held_on TEXT')
+    db.execute('CREATE INDEX IF NOT EXISTS session_offering ON class_sessions(offering_id,held_on,id)')
+
+
+def add_pilot_schema(db):
+    """Apply additive Schema 4 pilot extensions cleanly for both SQLite and PostgreSQL."""
+    script = Path(__file__).with_name('schema_pilot.sql').read_text(encoding='utf-8')
+    for statement in script.split(';'):
+        if statement.strip():
+            db.execute(statement)
+    db.execute("ALTER TABLE invitations ADD COLUMN purpose TEXT NOT NULL DEFAULT 'initial' CHECK(purpose IN ('initial','recovery','additional_device'))")
+    db.execute("ALTER TABLE credentials ADD COLUMN label TEXT NOT NULL DEFAULT ''")
+    db.execute('ALTER TABLE credentials ADD COLUMN last_used_at DOUBLE PRECISION')
+    db.execute('ALTER TABLE credentials ADD COLUMN revoked_at DOUBLE PRECISION')
+    db.execute('ALTER TABLE credentials ADD COLUMN revoked_by TEXT REFERENCES users(id)')
+    db.execute("ALTER TABLE boundaries ADD COLUMN zone_key TEXT NOT NULL DEFAULT 'campus'")
+    db.execute("ALTER TABLE boundaries ADD COLUMN shape TEXT NOT NULL DEFAULT 'circle' CHECK(shape IN ('circle','polygon'))")
+    db.execute('ALTER TABLE boundaries ADD COLUMN polygon_json TEXT')
+    db.execute('ALTER TABLE boundaries ADD COLUMN active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1))')
+    db.execute("ALTER TABLE course_offerings ADD COLUMN boundary_zone TEXT NOT NULL DEFAULT 'campus'")
+    db.execute('ALTER TABLE class_sessions ADD COLUMN boundary_zone TEXT')
+    ensure_performance_indexes(db)
+
+
 def migrate():
-    """Upgrade an offline v3 database while preserving its records."""
+    """Upgrade an offline v3 database to Schema 4 while preserving all records."""
     if current_app.config.get('DATABASE_URL'):
-        initialize_postgres()
+        migrate_postgres()
         return None
     path = Path(current_app.config['V3_DATABASE']).resolve()
     if not path.is_file():
@@ -124,26 +173,32 @@ def migrate():
     backup_path = None
     with transaction():
         versions = [row[0] for row in db.execute('SELECT version FROM v3_metadata')]
-        if versions == [2]:
+        if versions == [SCHEMA_VERSION]:
             return None
-        if versions != [1]:
+        if versions not in ([1], [2], [3]):
             raise ValueError('Unsupported schema version.')
         # A separate read connection snapshots committed data while this writer
         # holds the migration lock. SQLite backup includes committed WAL pages.
         backup_dir = path.parent / 'backups'
         backup_dir.mkdir(exist_ok=True)
-        backup_path = backup_dir / f'{path.stem}-schema1-{uuid.uuid4().hex}.db'
+        backup_path = backup_dir / f'{path.stem}-schema{versions[0]}-{uuid.uuid4().hex}.db'
         backup_path.touch(exist_ok=False)
         with sqlite3.connect(path.as_uri() + '?mode=ro', uri=True) as source:
             with sqlite3.connect(backup_path) as destination:
                 source.backup(destination)
                 if destination.execute('PRAGMA integrity_check').fetchone()[0] != 'ok':
                     raise ValueError('Backup integrity check failed; migration cancelled.')
-        db.execute('ALTER TABLE class_sessions ADD COLUMN archived_at REAL')
-        db.execute('ALTER TABLE auth_challenges ADD COLUMN issued_at REAL NOT NULL DEFAULT 0')
+        version = versions[0]
+        if version == 1:
+            db.execute('ALTER TABLE class_sessions ADD COLUMN archived_at REAL')
+            db.execute('ALTER TABLE auth_challenges ADD COLUMN issued_at REAL NOT NULL DEFAULT 0')
+        if version <= 2:
+            add_course_schema(db)
+        if version <= 3:
+            add_pilot_schema(db)
         db.execute('ALTER TABLE v3_metadata RENAME TO v3_metadata_previous')
-        db.execute('CREATE TABLE v3_metadata (version INTEGER PRIMARY KEY CHECK(version=2))')
-        db.execute('INSERT INTO v3_metadata VALUES(2)')
+        db.execute(f'CREATE TABLE v3_metadata (version INTEGER PRIMARY KEY CHECK(version={SCHEMA_VERSION}))')
+        db.execute('INSERT INTO v3_metadata VALUES(?)', (SCHEMA_VERSION,))
         db.execute('DROP TABLE v3_metadata_previous')
         if db.execute('PRAGMA foreign_key_check').fetchone() is not None:
             raise ValueError('Foreign-key check failed; migration cancelled.')
@@ -153,7 +208,7 @@ def migrate():
 
 
 def initialize_postgres():
-    """Initialize PostgreSQL schema 2, rejecting incompatible existing tables."""
+    """Initialize PostgreSQL schema 4, rejecting incompatible existing tables."""
     with transaction() as db:
         lock_resource(db, 'migration', 'schema')
         tables = {r[0] for r in db.execute("SELECT tablename FROM pg_tables WHERE schemaname=current_schema()")}
@@ -161,6 +216,28 @@ def initialize_postgres():
             raise ValueError('Refusing to initialise PostgreSQL in a non-v3 schema.')
         if 'v3_metadata' in tables:
             versions = [r[0] for r in db.execute('SELECT version FROM v3_metadata')]
-            if versions != [2]: raise ValueError('Unsupported PostgreSQL schema version.')
+            if versions != [SCHEMA_VERSION]:
+                raise ValueError('Schema migration required. Stop the backend and run migrate-db before restarting.')
+            ensure_performance_indexes(db)
             return
         db.executescript(Path(__file__).with_name('schema_postgres.sql').read_text(encoding='utf-8'))
+
+
+def migrate_postgres():
+    with transaction() as db:
+        lock_resource(db, 'migration', 'schema')
+        versions = [row[0] for row in db.execute('SELECT version FROM v3_metadata')]
+        if versions == [SCHEMA_VERSION]:
+            return
+        if versions not in ([2], [3]):
+            raise ValueError('Unsupported PostgreSQL schema version.')
+        version = versions[0]
+        db.execute('LOCK TABLE class_sessions, boundaries, credentials, invitations IN ACCESS EXCLUSIVE MODE')
+        if version <= 2:
+            add_course_schema(db)
+        if version <= 3:
+            add_pilot_schema(db)
+        db.execute('ALTER TABLE v3_metadata RENAME TO v3_metadata_previous')
+        db.execute(f'CREATE TABLE v3_metadata (version INTEGER PRIMARY KEY CHECK(version={SCHEMA_VERSION}))')
+        db.execute('INSERT INTO v3_metadata VALUES(?)', (SCHEMA_VERSION,))
+        db.execute('DROP TABLE v3_metadata_previous')

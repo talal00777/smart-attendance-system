@@ -9,8 +9,9 @@ from .db import get_db, is_postgres, lock_resource, transaction
 
 TABLES = (
     'users', 'invitations', 'credentials', 'login_sessions', 'auth_challenges', 'boundaries',
+    'semesters', 'courses', 'course_offerings', 'offering_instructors', 'course_enrolments',
     'class_sessions', 'enrolments', 'windows', 'qr_tokens', 'attempts', 'checkpoints',
-    'attendance', 'review_requests', 'audit', 'rate_limits',
+    'in_person_verifications', 'attendance', 'review_requests', 'audit', 'rate_limits',
 )
 
 
@@ -33,8 +34,8 @@ def import_sqlite(source_path):
     counts = {}
     with closing(sqlite3.connect(source_path.as_uri() + '?mode=ro', uri=True)) as source:
         source.execute('BEGIN')
-        if source.execute('SELECT version FROM v3_metadata').fetchall() != [(2,)]:
-            raise ValueError('Source must be v3 SQLite schema 2; migrate it offline first.')
+        if source.execute('SELECT version FROM v3_metadata').fetchall() != [(4,)]:
+            raise ValueError('Source must be v3 SQLite schema 4; migrate it offline first.')
         if source.execute('PRAGMA integrity_check').fetchone()[0] != 'ok' or source.execute('PRAGMA foreign_key_check').fetchone():
             raise ValueError('Source integrity check failed.')
         with transaction() as db:
