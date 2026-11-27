@@ -7,9 +7,21 @@
   <script type="module" src="{{ url_for('static', filename='v3.js') }}"></script>
 </head>
 <body>
-<header class="topbar"><a class="brand" href="/">S<span class="brand-name">Smart Attendance</span></a>{% if not is_production %}<span class="prototype">LOCAL PROTOTYPE</span>{% endif %}<div id="identity"></div><button id="logout" class="quiet" hidden>Sign out</button></header>
+<header class="topbar">
+  <a id="brand-link" class="brand" href="/"><span class="brand-mark" aria-hidden="true">S</span><span class="brand-name">Smart Attendance</span></a>
+  {% if not is_production %}<span class="prototype">LOCAL PROTOTYPE</span>{% endif %}
+  <a id="nav-home" class="nav-home" href="/" hidden>Dashboard</a>
+  <div class="topbar-right">
+    <div id="identity"></div>
+    <button id="logout" class="quiet" hidden>Sign out</button>
+  </div>
+</header>
 <main>
-  <section class="intro"><p class="eyebrow">A CLEAR RECORD, A FAIR PROCESS</p><h1>Your classroom.<br>Your presence.</h1><p>Two checkpoints. One registered passkey. Location checked only when you verify attendance.</p></section>
+  <section id="intro-hero" class="intro">
+    <p class="eyebrow">A CLEAR RECORD, A FAIR PROCESS</p>
+    <h1>Your classroom.<br>Your presence.</h1>
+    <p>Two checkpoints. One registered passkey. Location checked only when you verify attendance.</p>
+  </section>
   <div id="notice" class="notice" hidden></div>
   <dialog id="confirm-dialog" class="confirm-dialog" aria-labelledby="confirm-title">
     <form method="dialog" class="confirm-box">
@@ -21,34 +33,249 @@
       </div>
     </form>
   </dialog>
+
   <section id="auth-panel" class="grid two">
-    <article class="card"><span class="step">01 / WELCOME BACK</span><h2>Sign in with a passkey</h2><p>Use the credential registered to your university account. Your device may offer fingerprint, face or PIN verification.</p><button id="login">Sign in</button></article>
-    <article class="card"><span class="step">FIRST TIME HERE?</span><h2>Register your device</h2><p>Use the single-use invitation supplied by your authorised operator after your identity check.</p><form id="register-form"><label>Enrolment invitation<input name="invitation" id="invitation" type="password" required autocomplete="off"></label><details><summary>Optional device label</summary><label>Device label<input name="label" id="device-label" maxlength="80" placeholder="e.g. Android phone or classroom laptop"></label></details><button>Register passkey</button></form></article>
+    <article class="card">
+      <span class="step">01 / WELCOME BACK</span>
+      <h2>Sign in with a passkey</h2>
+      <p>Use the credential registered to your university account. Your device may offer fingerprint, face or PIN verification.</p>
+      <button id="login">Sign in</button>
+    </article>
+    <article class="card">
+      <span class="step">FIRST TIME HERE?</span>
+      <h2>Register your device</h2>
+      <p>Use the single-use invitation supplied by your authorised operator after your identity check.</p>
+      <form id="register-form">
+        <label>Enrolment invitation<input name="invitation" id="invitation" type="password" required autocomplete="off"></label>
+        <details><summary>Optional device label</summary><div class="details-body"><label>Device label<input name="label" id="device-label" maxlength="80" placeholder="e.g. Android phone or classroom laptop"></label></div></details>
+        <button>Register passkey</button>
+      </form>
+    </article>
   </section>
+
   <section id="workspace" hidden>
-    <div class="section-title"><div><p class="eyebrow">YOUR WORKSPACE</p><h2 id="workspace-title">Attendance</h2></div><button id="refresh" class="quiet">Refresh</button></div>
-    <div id="student-tools" class="card" hidden>
-      <h2>Verify a checkpoint</h2><p>Scan the current classroom QR. Once accepted, complete device and location verification in under one minute.</p>
-      <div class="actions"><button id="camera">Open camera</button><button id="stop-camera" class="quiet" hidden>Stop camera</button><label class="file-button">Scan QR image<input id="qr-file" type="file" accept="image/*"></label></div>
-      <video id="camera-view" muted playsinline hidden></video>
-      <p id="attempt-status" aria-live="polite"></p><div class="actions"><button id="continue-verify" hidden>Continue passkey verification</button><button id="cancel-attempt" class="quiet" hidden>Cancel &amp; record for review</button><button id="retry-submit" hidden>Retry verification submission</button><button id="retry-result" class="quiet" hidden>Check submitted result</button></div>
-      <details><summary>Use a decoded QR payload</summary><form id="payload-form"><label>Current QR payload<input id="qr-payload" name="qr" autocomplete="off" required placeholder="SAT3:…"></label><button>Verify checkpoint</button></form><p class="hint">The same server expiry, passkey and location checks apply.</p></details>
-    </div>
-    <section id="professor-tools" class="card" hidden><h2>Create a class session</h2><form id="session-form" class="form-row"><label>Class title<input name="title" required maxlength="120"></label><label id="professor-field" hidden>Professor<select name="professor_id" id="professor-select"></select></label><button>Create session</button></form></section>
-    <section id="admin-tools" hidden>
-      <div class="grid two">
-        <article class="card"><h2>Campus boundary</h2><p>Configure legitimate campus zones. Saved versions preserve in-flight attempts.</p><form id="boundary-form"><label>Boundary label<input name="label" required maxlength="120" placeholder="Campus boundary"></label><div id="circle-fields" class="grid two compact"><label>Latitude<input name="latitude" type="number" step="any" min="-90" max="90" required></label><label>Longitude<input name="longitude" type="number" step="any" min="-180" max="180" required></label><label>Radius (metres)<input name="radius_m" type="number" min="1" max="100000" required></label><label>Maximum uncertainty (metres)<input name="accuracy_limit_m" type="number" min="1" max="10000" required></label></div><details id="boundary-advanced"><summary>Zone &amp; polygon options</summary><div class="grid two compact"><label>Zone key<input name="zone_key" value="campus" required maxlength="40" placeholder="campus"></label><label>Shape<select name="shape" id="boundary-shape"><option value="circle">Circle</option><option value="polygon">Polygon</option></select></label></div><div id="polygon-fields" hidden><label>Polygon ring JSON ([[lat,lon], ...])<textarea name="polygon" id="boundary-polygon" rows="3" placeholder="[[47.531,21.626],[47.532,21.626],[47.532,21.628],[47.531,21.628]]"></textarea></label></div></details><button>Save boundary version</button></form><p id="boundary-zones"></p></article>
-        <article class="card"><h2>Provision an account</h2><form id="user-form"><label>Student/staff reference<input name="reference" required maxlength="120"></label><label>Display name<input name="name" required maxlength="120"></label><label>Role<select name="role"><option value="student">Student</option><option value="professor">Professor</option><option value="admin">Administrator</option></select></label><details><summary>Invitation lifetime (default 15 minutes)</summary><label>Invitation lifetime<select name="ttl_seconds"><option value="900">15 minutes (in-person)</option><option value="86400">24 hours (pilot wave)</option><option value="259200">72 hours (onboarding wave)</option></select></label></details><button>Create invitation</button></form><div id="invitation-result" class="invitation" hidden></div></article>
+    <nav id="breadcrumb" class="breadcrumb" aria-label="Breadcrumb" hidden></nav>
+    <div class="section-title">
+      <div>
+        <p id="workspace-eyebrow" class="eyebrow">YOUR DASHBOARD</p>
+        <h2 id="workspace-title">Dashboard</h2>
       </div>
-      <article class="card"><h2>Credential recovery &amp; extra devices</h2><p>Perform an identity recheck before continuing. Recovery revokes existing passkeys and login sessions; adding a device keeps existing keys active.</p><form id="recovery-form" class="form-row"><label>Account<select id="recovery-user" name="user_id"></select></label><label>Action<select name="mode" id="recovery-mode"><option value="recover">Recover account (revoke old passkeys)</option><option value="invite-device">Add another device (keep existing passkeys)</option></select></label><label>Reason (no location or biometric data)<input name="reason" required maxlength="300"></label><label class="check"><input type="checkbox" name="identity_checked" required>I have rechecked this person's identity.</label><button>Issue replacement invitation</button></form></article>
-      <details id="bulk-user-panel" class="card"><summary>Bulk provision accounts (CSV)</summary><p>Format: <code>reference,name,role</code> (one per line, up to 500 accounts).</p><form id="bulk-user-form"><label>Account CSV<textarea name="csv" rows="4" required placeholder="stu-101,Alex Kim,student&#10;stu-102,Sam Patel,student"></textarea></label><label>Invitation lifetime<select name="ttl_seconds"><option value="86400">24 hours</option><option value="259200">72 hours</option><option value="900">15 minutes</option></select></label><label class="check"><input type="checkbox" name="skip_existing">Skip existing references</label><button>Provision CSV batch</button></form><div id="bulk-invitation-result" class="invitation" hidden></div></details>
+      <div class="actions">
+        <button id="refresh" class="quiet" type="button">Refresh</button>
+      </div>
+    </div>
+
+    <!-- Home Dashboard (/) -->
+    <section id="page-dashboard" hidden></section>
+
+    <!-- Student Checkpoint Verification (/verify) -->
+    <section id="page-verify" hidden>
+      <div id="student-tools" class="card">
+        <h2>Verify a checkpoint</h2>
+        <p>Scan the current classroom QR. Once accepted, complete device and location verification in under one minute.</p>
+        <div class="actions">
+          <button id="camera" type="button">Open camera</button>
+          <button id="stop-camera" class="quiet" type="button" hidden>Stop camera</button>
+          <label class="file-button">Scan QR image<input id="qr-file" type="file" accept="image/*"></label>
+        </div>
+        <video id="camera-view" muted playsinline hidden></video>
+        <p id="attempt-status" aria-live="polite"></p>
+        <div class="actions">
+          <button id="continue-verify" type="button" hidden>Continue passkey verification</button>
+          <button id="cancel-attempt" class="quiet" type="button" hidden>Cancel &amp; record for review</button>
+          <button id="retry-submit" type="button" hidden>Retry verification submission</button>
+          <button id="retry-result" class="quiet" type="button" hidden>Check submitted result</button>
+        </div>
+        <details>
+          <summary>Use a decoded QR payload</summary>
+          <form id="payload-form">
+            <label>Current QR payload<input id="qr-payload" name="qr" autocomplete="off" required placeholder="SAT3:…"></label>
+            <button>Verify checkpoint</button>
+          </form>
+          <p class="hint">The same server expiry, passkey and location checks apply.</p>
+        </details>
+      </div>
     </section>
-    <div class="form-row"><label>Session view<select id="session-scope"><option value="active">Active sessions</option><option value="archived">Archived sessions</option><option value="all">All sessions</option></select></label><label>Find a session<input id="session-search" type="search" placeholder="Search by class title"></label></div>
-    <div id="sessions" class="grid two"></div>
-    <section id="session-detail" class="card" hidden><div class="section-title"><h2 id="detail-title">Session</h2><button id="close-detail" class="quiet">Close panel</button></div><div id="detail-controls"></div><div id="qr-display" hidden><div class="qr-layout"><img id="qr-image" alt="Current rotating classroom attendance QR"><div class="qr-info"><div class="actions"><span class="badge" id="qr-stage"></span><span class="badge pending" id="qr-countdown" hidden></span></div><h3>Scan. Verify. Complete.</h3><p>QR tokens rotate continuously and expire within five seconds.</p><p id="qr-live-count" aria-live="polite"></p><p id="qr-status" aria-live="polite"></p><div class="actions"><button id="fullscreen-qr" type="button" class="quiet">Fullscreen QR</button><button id="hide-qr" type="button" class="quiet">Hide QR</button></div></div></div></div><div id="roster"></div></section>
-    <details id="account-privacy-panel" class="card"><summary>My passkeys &amp; personal data export</summary><div id="my-credentials-list"></div><div class="actions"><button id="export-my-data" type="button" class="quiet">Download my data (JSON)</button></div></details>
+
+    <!-- Courses & Academic Panel (/courses, /courses/<id>, /admin/academics) -->
+    <section id="academic-panel" hidden></section>
+
+    <!-- Session creation & list (/sessions and Classes tab of /courses/<id>) -->
+    <section id="sessions-view" hidden>
+      <section id="professor-tools" class="card" hidden>
+        <h2>Create a class session</h2>
+        <form id="session-form" class="form-row">
+          <label>Class title<input name="title" required maxlength="120"></label>
+          <label id="professor-field" hidden>Professor<select name="professor_id" id="professor-select"></select></label>
+          <button>Create session</button>
+        </form>
+      </section>
+      <div id="session-filter-bar" class="card">
+        <div class="form-row">
+          <label>Session view<select id="session-scope"><option value="active">Active sessions</option><option value="archived">Archived sessions</option><option value="all">All sessions</option></select></label>
+          <label>Find a session<input id="session-search" type="search" placeholder="Search by class title"></label>
+        </div>
+      </div>
+      <div id="sessions" class="grid two"></div>
+    </section>
+
+    <!-- Dedicated Session Management Page (/sessions/<id>) -->
+    <section id="session-detail" class="card" hidden>
+      <div class="section-title">
+        <h2 id="detail-title">Session</h2>
+        <button id="close-detail" class="quiet" type="button">Back to sessions</button>
+      </div>
+      <div id="detail-controls"></div>
+      <div id="qr-display" hidden>
+        <div class="qr-layout">
+          <img id="qr-image" alt="Current rotating classroom attendance QR">
+          <div class="qr-info">
+            <div class="actions"><span class="badge" id="qr-stage"></span><span class="badge pending" id="qr-countdown" hidden></span></div>
+            <h3>Scan. Verify. Complete.</h3>
+            <p>QR tokens rotate continuously and expire within five seconds.</p>
+            <p id="qr-live-count" aria-live="polite"></p>
+            <p id="qr-status" aria-live="polite"></p>
+            <div class="actions">
+              <button id="fullscreen-qr" type="button" class="quiet">Fullscreen QR</button>
+              <button id="hide-qr" type="button" class="quiet">Hide QR</button>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div id="roster"></div>
+    </section>
+
+    <!-- Admin: Campus Boundaries (/admin/boundaries) -->
+    <section id="page-admin-boundaries" hidden>
+      <article id="active-boundary-card" class="card">
+        <h2>Current active boundary</h2>
+        <div id="active-boundary-summary"></div>
+        <div id="boundary-zones-table"></div>
+        <div class="actions">
+          <button id="load-active-boundary" type="button" class="quiet" hidden>Load active boundary into form</button>
+        </div>
+      </article>
+      <article class="card">
+        <h2>Save a new boundary version</h2>
+        <p>Configure legitimate campus zones. Saved versions preserve in-flight attempts, and this form clears after saving.</p>
+        <form id="boundary-form">
+          <label>Boundary label<input name="label" required maxlength="120" placeholder="Campus boundary"></label>
+          <div id="circle-fields" class="grid two compact">
+            <label>Latitude<input name="latitude" type="number" step="any" min="-90" max="90" required></label>
+            <label>Longitude<input name="longitude" type="number" step="any" min="-180" max="180" required></label>
+            <label>Radius (metres)<input name="radius_m" type="number" min="1" max="100000" required></label>
+            <label>Maximum uncertainty (metres)<input name="accuracy_limit_m" type="number" min="1" max="10000" required></label>
+          </div>
+          <details id="boundary-advanced">
+            <summary>Zone &amp; polygon options</summary>
+            <div class="details-body">
+              <div class="grid two compact">
+                <label>Zone key<input name="zone_key" value="campus" required maxlength="40" placeholder="campus"></label>
+                <label>Shape<select name="shape" id="boundary-shape"><option value="circle">Circle</option><option value="polygon">Polygon</option></select></label>
+              </div>
+              <div id="polygon-fields" hidden>
+                <label>Polygon ring JSON ([[lat,lon], ...])<textarea name="polygon" id="boundary-polygon" rows="3" placeholder="[[47.531,21.626],[47.532,21.626],[47.532,21.628],[47.531,21.628]]"></textarea></label>
+              </div>
+            </div>
+          </details>
+          <div class="actions">
+            <button>Save boundary version</button>
+            <button id="clear-boundary-form" type="button" class="quiet">Clear form</button>
+          </div>
+        </form>
+        <div id="boundary-diagnostic-wrap"></div>
+      </article>
+    </section>
+
+    <!-- Admin: Accounts & Access (/admin/accounts) -->
+    <section id="page-admin-accounts" hidden>
+      <div id="accounts-tabs" class="tab-bar" role="tablist">
+        <button type="button" class="tab-btn active" data-accounts-tab="provision">Provision accounts</button>
+        <button type="button" class="tab-btn" data-accounts-tab="directory">Account directory &amp; passkeys</button>
+        <button type="button" class="tab-btn" data-accounts-tab="recovery">Recovery &amp; extra devices</button>
+      </div>
+      <div id="accounts-tab-provision" class="grid two">
+        <article class="card">
+          <h2>Provision an account</h2>
+          <form id="user-form">
+            <label>Student/staff reference<input name="reference" required maxlength="120"></label>
+            <label>Display name<input name="name" required maxlength="120"></label>
+            <label>Role<select name="role"><option value="student">Student</option><option value="professor">Professor</option><option value="admin">Administrator</option></select></label>
+            <details>
+              <summary>Invitation lifetime (default 15 minutes)</summary>
+              <div class="details-body">
+                <label>Invitation lifetime<select name="ttl_seconds"><option value="900">15 minutes (in-person)</option><option value="86400">24 hours (pilot wave)</option><option value="259200">72 hours (onboarding wave)</option></select></label>
+              </div>
+            </details>
+            <button>Create invitation</button>
+          </form>
+          <div id="invitation-result" class="invitation" hidden></div>
+        </article>
+        <article class="card">
+          <h2>Bulk provision accounts (CSV)</h2>
+          <p>Format: <code>reference,name,role</code> (one per line, up to 500 accounts).</p>
+          <form id="bulk-user-form">
+            <label>Account CSV<textarea name="csv" rows="5" required placeholder="stu-101,Alex Kim,student&#10;stu-102,Sam Patel,student"></textarea></label>
+            <label>Invitation lifetime<select name="ttl_seconds"><option value="86400">24 hours</option><option value="259200">72 hours</option><option value="900">15 minutes</option></select></label>
+            <label class="check"><input type="checkbox" name="skip_existing">Skip existing references</label>
+            <button>Provision CSV batch</button>
+          </form>
+          <div id="bulk-invitation-result" class="invitation" hidden></div>
+        </article>
+      </div>
+      <div id="accounts-tab-directory" hidden></div>
+      <div id="accounts-tab-recovery" hidden>
+        <article class="card">
+          <h2>Credential recovery &amp; extra devices</h2>
+          <p>Perform an identity recheck before continuing. Recovery revokes existing passkeys and login sessions; adding a device keeps existing keys active.</p>
+          <form id="recovery-form" class="form-row">
+            <label>Account<select id="recovery-user" name="user_id"></select></label>
+            <label>Action<select name="mode" id="recovery-mode"><option value="recover">Recover account (revoke old passkeys)</option><option value="invite-device">Add another device (keep existing passkeys)</option></select></label>
+            <label>Reason (no location or biometric data)<input name="reason" required maxlength="300"></label>
+            <label class="check"><input type="checkbox" name="identity_checked" required>I have rechecked this person's identity.</label>
+            <button>Issue replacement invitation</button>
+          </form>
+          <div id="recovery-invitation-result" class="invitation" hidden></div>
+        </article>
+      </div>
+    </section>
+
+    <!-- Admin: Categorized Audit Log & Integrations (/admin/audit) -->
+    <section id="page-admin-audit" hidden></section>
+
+    <!-- Staff: Reports & Exports (/exports) -->
+    <section id="page-exports" hidden></section>
+
+    <!-- All roles: My Passkeys & Categorized Data Export (/account) -->
+    <section id="page-account" hidden>
+      <article class="card">
+        <h2>My registered passkeys</h2>
+        <p>Device verification credentials linked to your account. Private keys and biometrics remain on your device.</p>
+        <div id="my-credentials-list"></div>
+      </article>
+      <article class="card">
+        <h2>Personal data export</h2>
+        <p>Browse your stored records by category, download an individual category as CSV, or export the complete JSON archive.</p>
+        <div id="export-category-tabs" class="tab-bar" role="tablist">
+          <button type="button" class="tab-btn active" data-export-section="sessions">Attendance history</button>
+          <button type="button" class="tab-btn" data-export-section="courses">Course enrolments</button>
+          <button type="button" class="tab-btn" data-export-section="attempts">Attempt outcomes</button>
+          <button type="button" class="tab-btn" data-export-section="credentials">Passkeys</button>
+          <button type="button" class="tab-btn" data-export-section="profile">Profile</button>
+        </div>
+        <div class="actions">
+          <a id="export-section-csv" class="button-link quiet" href="/api/v3/me/export?section=sessions&amp;format=csv">Download section (CSV)</a>
+          <button id="export-my-data" type="button" class="quiet">Download full archive (JSON)</button>
+        </div>
+        <div id="my-export-preview"></div>
+      </article>
+    </section>
   </section>
-  <footer><strong>Your privacy.</strong> Location is checked only during verification. Biometric templates are never stored. Technical problems can be reviewed and do not automatically mark you absent.{% if not is_production %}<p>Use test accounts during development. Institutional use requires a records-retention policy.</p>{% endif %}</footer>
+
+  <footer>
+    <strong>Your privacy.</strong> Location is checked only during verification. Biometric templates are never stored. Technical problems can be reviewed and do not automatically mark you absent.
+    {% if not is_production %}<p>Use test accounts during development. Institutional use requires a records-retention policy.</p>{% endif %}
+  </footer>
 </main>
 </body>
 </html>

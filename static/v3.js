@@ -7,33 +7,64 @@ import { createAcademicWorkspace } from './courses.js';
 const $ = (selector) => document.querySelector(selector);
 let academic = null, courseContext = null, courseFilter = null;
 let me = null, sessions = [], scanner = null, processing = false, selected = null;
+let activeBoundary = null, activeZones = [];
 let qrTimer = null, qrGeneration = 0, lastAttempt = null, pendingAttempt = null, lastSubmission = null, lastServerTime = 0;
 let qrExpiryTimer = null, qrRequest = null, qrCountdownTimer = null, qrLiveTimer = null;
 let noticeTimer = null;
 let managedStudents = [];
-let refreshSequence = 0, refreshRequests = 0;
-let sessionOffset = 0, studentOffset = 0, studentRequest = 0, auditOffset = 0;
+let refreshSequence = 0, refreshRequests = 0, routeGeneration = 0;
+let sessionOffset = 0, studentOffset = 0, studentRequest = 0;
+let auditOffset = 0, auditCategory = 'all', cachedExportData = null, activeExportSection = 'sessions';
+let currentRoute = { page: 'dashboard' };
 const reasonDrafts = new Map(), choiceStates = new Map();
+
+const AUDIT_CATEGORY_LABELS = {
+  all: 'All events',
+  auth: 'Auth & passkeys',
+  attendance: 'Attendance & reviews',
+  courses: 'Courses & rosters',
+  sessions: 'Sessions & windows',
+  boundaries: 'Boundaries',
+  accounts: 'Accounts & access',
+  exports: 'Exports & retention',
+};
 
 function debounce(handler) {
   let timer;
-  return () => { clearTimeout(timer); timer = setTimeout(() => Promise.resolve(handler()).catch(error => notice(error.message, true)), 300); };
+  return () => { clearTimeout(timer); timer = setTimeout(() => Promise.resolve(handler()).catch(noticeError), 300); };
+}
+function el(tag, content, className) {
+  const node = document.createElement(tag);
+  if (content !== undefined) node.textContent = content;
+  if (className) node.className = className;
+  return node;
+}
+function action(label, handler, className = '') {
+  const button = el('button', label, className);
+  button.type = 'button';
+  button.addEventListener('click', async () => {
+    button.disabled = true;
+    try { await handler(); }
+    catch (error) { noticeError(error); }
+    finally { button.disabled = false; }
+  });
+  return button;
+}
+function field(label, input) {
+  const node = el('label', label);
+  node.append(input);
+  return node;
 }
 function pageControls(page, change, label) {
   const controls = el('div', undefined, 'actions');
   if (!page) return controls;
   const previous = action(`Previous ${label}`, () => change(Math.max(0, page.offset - page.limit)), 'quiet');
   const next = action(`Next ${label}`, () => change(page.next_offset), 'quiet');
-  previous.disabled = page.offset === 0; next.disabled = !page.has_more;
-  controls.append(previous, el('span', `Page ${Math.floor(page.offset / page.limit) + 1}`), next);
+  previous.disabled = page.offset === 0;
+  next.disabled = !page.has_more;
+  controls.append(previous, el('span', `Page ${Math.floor(page.offset / page.limit) + 1}`, 'session-meta'), next);
   return controls;
 }
-const el = (tag, content, className) => {
-  const node = document.createElement(tag);
-  if (content !== undefined) node.textContent = content;
-  if (className) node.className = className;
-  return node;
-};
 function confirmAction(message) {
   const dialog = $('#confirm-dialog');
   if (!dialog || typeof dialog.showModal !== 'function') return Promise.resolve(window.confirm(message));
@@ -53,14 +84,22 @@ function notice(message, error = false, persistent = false) {
   const node = $('#notice');
   const content = el('span', message);
   content.setAttribute('role', error ? 'alert' : 'status');
-  const dismiss = el('button', '×', 'notice-dismiss'); dismiss.type = 'button';
+  const dismiss = el('button', '×', 'notice-dismiss');
+  dismiss.type = 'button';
   dismiss.setAttribute('aria-label', 'Dismiss notification');
   dismiss.addEventListener('click', dismissNotice);
-  node.replaceChildren(content, dismiss); node.hidden = false;
+  node.replaceChildren(content, dismiss);
+  node.hidden = false;
   node.className = error ? 'notice error' : 'notice';
-  if (!error && !persistent) noticeTimer = setTimeout(() => {
-    if (!node.matches(':hover') && !node.contains(document.activeElement)) dismissNotice();
-  }, 8000);
+  if (!error && !persistent) {
+    noticeTimer = setTimeout(() => {
+      if (!node.matches(':hover') && !node.contains(document.activeElement)) dismissNotice();
+    }, 8000);
+  }
+}
+function noticeError(error) {
+  if (!error || error.handledAuth) return;
+  notice(error.message || String(error), true);
 }
 function reveal(selector) {
   const node = $(selector);
@@ -69,10 +108,41 @@ function reveal(selector) {
   node.focus({ preventScroll: true });
   node.scrollIntoView({ behavior: 'instant', block: 'start' });
 }
+
+function forceSignOut(message = 'Your session ended (signed in elsewhere, expired, or revoked). Please sign in again.') {
+  sessionPoller.stop();
+  stopCamera();
+  hideQR();
+  clearPendingAttempt();
+  lastAttempt = null;
+  lastSubmission = null;
+  me = null;
+  academic = null;
+  sessions = [];
+  selected = null;
+  courseContext = null;
+  courseFilter = null;
+  cachedExportData = null;
+  $('#workspace').hidden = true;
+  $('#logout').hidden = true;
+  $('#nav-home').hidden = true;
+  $('#breadcrumb').hidden = true;
+  $('#identity').textContent = '';
+  $('#intro-hero').hidden = false;
+  $('#auth-panel').hidden = false;
+  if (location.pathname !== '/' || location.search) {
+    history.replaceState({}, '', '/');
+  }
+  notice(message, true, true);
+}
+
 const cookie = (name) => document.cookie.split('; ').find(part => part.startsWith(`${name}=`))?.slice(name.length + 1) || '';
 async function api(path, data, signal) {
   const response = await fetch(`/api/v3${path}`, {
-    method: data === undefined ? 'GET' : 'POST', credentials: 'same-origin', cache: 'no-store', signal,
+    method: data === undefined ? 'GET' : 'POST',
+    credentials: 'same-origin',
+    cache: 'no-store',
+    signal,
     headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': cookie('attendance_csrf') },
     ...(data === undefined ? {} : { body: JSON.stringify(data) }),
   });
@@ -86,10 +156,21 @@ async function api(path, data, signal) {
     }
   } catch { result = {}; }
   if (!response.ok) {
+    if (response.status === 401 && me !== null && !path.startsWith('/auth/')) {
+      forceSignOut();
+      const authError = new Error(result.message || 'Session ended.');
+      authError.status = 401;
+      authError.state = result.state;
+      authError.handledAuth = true;
+      throw authError;
+    }
     const fallback = response.status >= 500
       ? `Server temporarily unavailable (HTTP ${response.status}). Check your result or retry; no absence was created.`
       : `Request failed (HTTP ${response.status}).`;
-    const error = new Error(result.message || fallback); error.status = response.status; error.state = result.state; throw error;
+    const error = new Error(result.message || fallback);
+    error.status = response.status;
+    error.state = result.state;
+    throw error;
   }
   return result;
 }
@@ -116,8 +197,13 @@ function credentialJSON(credential) {
     if (credential.response[key]) response[key] = encode(credential.response[key]);
   }
   if (credential.response.getTransports) response.transports = credential.response.getTransports();
-  return { id: credential.id, rawId: encode(credential.rawId), type: credential.type,
-    response, clientExtensionResults: credential.getClientExtensionResults() };
+  return {
+    id: credential.id,
+    rawId: encode(credential.rawId),
+    type: credential.type,
+    response,
+    clientExtensionResults: credential.getClientExtensionResults(),
+  };
 }
 async function deviceVerify(options, registration = false) {
   if (!window.PublicKeyCredential || !navigator.credentials) throw new Error('This browser needs a secure origin and passkey support.');
@@ -136,19 +222,25 @@ async function deviceVerify(options, registration = false) {
 }
 function bind(form, handler) {
   $(form)?.addEventListener('submit', async event => {
-    event.preventDefault(); const button = event.submitter || event.target.querySelector('button:not([type="button"])'); button.disabled = true;
-    try { await handler(event.target); } catch (error) { notice(error.message, true); }
+    event.preventDefault();
+    const button = event.submitter || event.target.querySelector('button:not([type="button"])');
+    button.disabled = true;
+    try { await handler(event.target); }
+    catch (error) { noticeError(error); }
     finally { button.disabled = false; }
   });
 }
+
+/* Authentication handlers */
 $('#login').addEventListener('click', async () => {
   $('#login').disabled = true;
   try {
     const { challenge_id, options } = await api('/auth/login/options', {});
     const credential = await deviceVerify(options);
     await api('/auth/login/complete', { challenge_id, credential });
-    notice('Signed in securely.'); await boot();
-  } catch (error) { notice(error.message, true); }
+    notice('Signed in securely.');
+    await boot();
+  } catch (error) { noticeError(error); }
   finally { $('#login').disabled = false; }
 });
 bind('#register-form', async form => {
@@ -157,21 +249,362 @@ bind('#register-form', async form => {
   notice('Complete the device passkey setup now. Registration currently has a 60-second limit; keep this tab open.', false, true);
   const credential = await deviceVerify(options, true);
   await api('/auth/register/complete', { challenge_id, credential, label: values.label || '' });
-  form.reset(); notice('Passkey registered. Your device verification stays on your device.'); await boot();
+  form.reset();
+  notice('Passkey registered. Your device verification stays on your device.');
+  await boot();
 });
 $('#logout').addEventListener('click', async () => {
-  try { await api('/auth/logout', {}); clearPendingAttempt(); stopCamera(); hideQR(); location.reload(); }
-  catch (error) { notice(error.message, true); }
+  try {
+    await api('/auth/logout', {});
+    forceSignOut('Signed out.');
+    notice('Signed out.');
+  } catch (error) { noticeError(error); }
 });
 
+/* Multi-page URL router */
+function parseRoute(pathname, search) {
+  const q = new URLSearchParams(search);
+  if (pathname === '/' && q.get('view')) {
+    const view = q.get('view');
+    if (view === 'course' && q.get('offering')) {
+      if (q.get('session')) return { redirect: `/sessions/${encodeURIComponent(q.get('session'))}` };
+      return { redirect: `/courses/${encodeURIComponent(q.get('offering'))}` };
+    }
+    if (view === 'existing') return { redirect: '/sessions' };
+    if (view === 'admin') return { redirect: '/admin/academics' };
+    return { redirect: '/courses' };
+  }
+  const clean = pathname.length > 1 && pathname.endsWith('/') ? pathname.slice(0, -1) : pathname;
+  if (clean === '/') return { page: 'dashboard' };
+  if (clean === '/verify') return { page: 'verify' };
+  if (clean === '/courses') {
+    return {
+      page: 'courses',
+      query: { semester: q.get('semester') || '', scope: q.get('scope') || 'active', q: q.get('q') || '', offset: Number(q.get('offset')) || 0 },
+    };
+  }
+  const courseMatch = clean.match(/^\/courses\/([^/]+)$/);
+  if (courseMatch) return { page: 'course', offeringId: decodeURIComponent(courseMatch[1]), tab: q.get('tab') || 'classes' };
+  if (clean === '/sessions') return { page: 'sessions' };
+  const sessionMatch = clean.match(/^\/sessions\/([^/]+)$/);
+  if (sessionMatch) return { page: 'session', sessionId: decodeURIComponent(sessionMatch[1]) };
+  if (clean === '/exports') return { page: 'exports' };
+  if (clean === '/account') return { page: 'account', section: q.get('section') || 'sessions' };
+  if (clean === '/admin/academics') return { page: 'admin-academics' };
+  if (clean === '/admin/boundaries') return { page: 'admin-boundaries' };
+  if (clean === '/admin/accounts') return { page: 'admin-accounts', tab: q.get('tab') || 'provision' };
+  if (clean === '/admin/audit') return { page: 'admin-audit', category: q.get('category') || 'all' };
+  return { page: 'dashboard' };
+}
+
+async function navigate(path, { replace = false } = {}) {
+  const target = new URL(path, location.origin);
+  const full = target.pathname + target.search;
+  if (full !== location.pathname + location.search) {
+    history[replace ? 'replaceState' : 'pushState']({}, '', full);
+  }
+  await renderRoute();
+}
+
+document.addEventListener('click', event => {
+  const link = event.target.closest?.('a[href]');
+  if (!link || !me) return;
+  if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
+  if (link.target || link.hasAttribute('download')) return;
+  const href = link.getAttribute('href');
+  if (!href || !href.startsWith('/') || href.startsWith('/api/')) return;
+  event.preventDefault();
+  navigate(href).catch(noticeError);
+});
+window.addEventListener('popstate', () => { if (me) renderRoute().catch(noticeError); });
+
+function setBreadcrumb(items) {
+  const bar = $('#breadcrumb');
+  bar.replaceChildren();
+  if (!items || items.length <= 1) {
+    bar.hidden = true;
+    return;
+  }
+  items.forEach((item, index) => {
+    if (index > 0) bar.append(el('span', '/', 'breadcrumb-sep'));
+    if (item.href && index < items.length - 1) {
+      const a = el('a', item.label);
+      a.href = item.href;
+      bar.append(a);
+    } else {
+      bar.append(el('span', item.label));
+    }
+  });
+  bar.hidden = false;
+}
+
+function setHeader(eyebrow, title, breadcrumbs = null) {
+  $('#workspace-eyebrow').textContent = eyebrow;
+  $('#workspace-title').textContent = title;
+  const isHome = currentRoute.page === 'dashboard';
+  $('#nav-home').classList.toggle('active', isHome);
+  setBreadcrumb(breadcrumbs);
+}
+
+function hideAllViews() {
+  stopCamera();
+  hideQR();
+  for (const id of [
+    '#page-dashboard', '#page-verify', '#academic-panel', '#sessions-view',
+    '#session-detail', '#page-admin-boundaries', '#page-admin-accounts',
+    '#page-admin-audit', '#page-exports', '#page-account',
+  ]) {
+    const node = $(id);
+    if (node) node.hidden = true;
+  }
+  $('#session-pagination')?.remove();
+}
+
+function makeDashTile(eyebrow, title, description, buttons) {
+  const card = el('article', undefined, 'dash-card');
+  const top = el('div');
+  top.append(el('span', eyebrow, 'step'), el('h3', title), el('p', description));
+  const actions = el('div', undefined, 'actions');
+  for (const btn of buttons) {
+    const a = el('a', btn.label, `button-link${btn.quiet ? ' quiet' : ''}`);
+    a.href = btn.href;
+    actions.append(a);
+  }
+  card.append(top, actions);
+  return card;
+}
+
+function renderDashboard() {
+  const container = $('#page-dashboard');
+  container.replaceChildren();
+  const grid = el('div', undefined, 'dash-grid');
+  if (me.role === 'student') {
+    setHeader('STUDENT DASHBOARD', `Welcome, ${me.name}`);
+    grid.append(
+      makeDashTile('01 / CHECK-IN', 'Verify attendance', 'Scan a live classroom QR code using your camera, an image, or a payload.', [
+        { label: 'Open QR scanner', href: '/verify' },
+      ]),
+      makeDashTile('02 / COURSES', 'My courses', 'Browse your enrolled semester courses, attendance summaries, and class history.', [
+        { label: 'View my courses', href: '/courses' },
+      ]),
+      makeDashTile('03 / STANDALONE', 'Existing sessions', 'Inspect standalone class records and submit attendance review requests.', [
+        { label: 'View sessions', href: '/sessions', quiet: true },
+      ]),
+      makeDashTile('04 / PRIVACY & KEYS', 'My passkeys & data', 'Inspect your registered passkeys and download categorized CSV or JSON exports.', [
+        { label: 'Passkeys & data export', href: '/account', quiet: true },
+      ]),
+    );
+  } else if (me.role === 'professor') {
+    setHeader('PROFESSOR DASHBOARD', `Welcome, ${me.name}`);
+    grid.append(
+      makeDashTile('01 / COURSES', 'My teaching', 'Open assigned courses, manage rosters, create class sessions, and view registers.', [
+        { label: 'Open my teaching', href: '/courses' },
+      ]),
+      makeDashTile('02 / STANDALONE', 'Existing sessions', 'Create standalone classes, open START/END checkpoints, and display projector QRs.', [
+        { label: 'Manage sessions', href: '/sessions', quiet: true },
+      ]),
+      makeDashTile('03 / REPORTS', 'Reports & CSV exports', 'Download formula-safe attendance sheets by course register or class session.', [
+        { label: 'Open exports', href: '/exports', quiet: true },
+      ]),
+      makeDashTile('04 / ACCOUNT', 'My passkeys & data', 'Inspect your enrolled passkeys and personal data export.', [
+        { label: 'Passkeys & data', href: '/account', quiet: true },
+      ]),
+    );
+  } else {
+    setHeader('ADMINISTRATOR DASHBOARD', `Welcome, ${me.name}`);
+    grid.append(
+      makeDashTile('01 / COURSES', 'Courses & offerings', 'Browse all semester offerings, course rosters, teaching teams, and registers.', [
+        { label: 'Open courses', href: '/courses' },
+      ]),
+      makeDashTile('02 / ACADEMICS', 'Academic setup', 'Create, rename, or archive semesters, catalogue courses, and semester offerings.', [
+        { label: 'Open academic setup', href: '/admin/academics' },
+      ]),
+      makeDashTile('03 / GEOFENCE', 'Campus boundaries', 'Review active zones, save new circle or polygon versions, and test location.', [
+        { label: 'Manage boundaries', href: '/admin/boundaries' },
+      ]),
+      makeDashTile('04 / USERS & KEYS', 'Accounts & access', 'Provision single or bulk CSV accounts, recover passkeys, and manage status.', [
+        { label: 'Manage accounts', href: '/admin/accounts' },
+      ]),
+      makeDashTile('05 / OVERSIGHT', 'Audit log & integrations', 'Inspect categorized audit trails by event type and view OIDC/LTI 1.3 status.', [
+        { label: 'Open audit log', href: '/admin/audit', quiet: true },
+      ]),
+      makeDashTile('06 / TOOLS', 'Sessions, exports & account', 'Manage standalone classes, download CSV reports, or inspect your own passkeys.', [
+        { label: 'Existing sessions', href: '/sessions', quiet: true },
+        { label: 'Exports', href: '/exports', quiet: true },
+        { label: 'My account', href: '/account', quiet: true },
+      ]),
+    );
+  }
+  container.append(grid);
+  container.hidden = false;
+}
+
+async function renderRoute() {
+  if (!me) return;
+  const ticket = ++routeGeneration;
+  const parsed = parseRoute(location.pathname, location.search);
+  if (parsed.redirect) {
+    history.replaceState({}, '', parsed.redirect);
+    return renderRoute();
+  }
+  currentRoute = parsed;
+
+  if (parsed.page.startsWith('admin-') && me.role !== 'admin') {
+    notice('Administrator access is required for that page.', true);
+    return navigate('/', { replace: true });
+  }
+  if (parsed.page === 'exports' && me.role === 'student') {
+    notice('Staff access is required for course and session reports.', true);
+    return navigate('/', { replace: true });
+  }
+  if (parsed.page === 'verify' && me.role !== 'student') {
+    notice('Checkpoint scanning is for student accounts.', true);
+    return navigate('/', { replace: true });
+  }
+
+  hideAllViews();
+  selected = null;
+  courseContext = null;
+  courseFilter = null;
+
+  if (parsed.page === 'dashboard') {
+    renderDashboard();
+    return;
+  }
+  if (parsed.page === 'verify') {
+    setHeader('STUDENT CHECK-IN', 'Verify attendance', [{ label: 'Dashboard', href: '/' }, { label: 'Verify attendance' }]);
+    $('#page-verify').hidden = false;
+    return;
+  }
+  if (parsed.page === 'courses') {
+    const label = me.role === 'professor' ? 'My teaching' : me.role === 'admin' ? 'Courses & offerings' : 'My courses';
+    setHeader('COURSES', label, [{ label: 'Dashboard', href: '/' }, { label }]);
+    $('#academic-panel').hidden = false;
+    await academic.renderCourses(parsed.query);
+    return;
+  }
+  if (parsed.page === 'course') {
+    const label = me.role === 'professor' ? 'My teaching' : me.role === 'admin' ? 'Courses' : 'My courses';
+    setHeader('COURSE', 'Loading course…', [{ label: 'Dashboard', href: '/' }, { label, href: '/courses' }, { label: 'Course' }]);
+    $('#academic-panel').hidden = false;
+    await academic.renderCourse(parsed.offeringId, parsed.tab);
+    return;
+  }
+  if (parsed.page === 'sessions') {
+    setHeader('STANDALONE SESSIONS', 'Existing sessions', [{ label: 'Dashboard', href: '/' }, { label: 'Existing sessions' }]);
+    courseFilter = 'none';
+    sessionOffset = 0;
+    $('#session-search').value = '';
+    $('#session-scope').value = 'active';
+    await configureSessionForm(null);
+    if (ticket !== routeGeneration) return;
+    $('#sessions-view').hidden = false;
+    await refresh();
+    return;
+  }
+  if (parsed.page === 'session') {
+    setHeader('CLASS SESSION', 'Session management', [{ label: 'Dashboard', href: '/' }, { label: 'Sessions', href: '/sessions' }, { label: 'Session' }]);
+    await showSession(parsed.sessionId);
+    return;
+  }
+  if (parsed.page === 'admin-academics') {
+    setHeader('ADMINISTRATION', 'Academic setup', [{ label: 'Dashboard', href: '/' }, { label: 'Academic setup' }]);
+    $('#academic-panel').hidden = false;
+    await academic.renderAdminAcademics();
+    return;
+  }
+  if (parsed.page === 'admin-boundaries') {
+    setHeader('ADMINISTRATION', 'Campus boundaries', [{ label: 'Dashboard', href: '/' }, { label: 'Campus boundaries' }]);
+    $('#page-admin-boundaries').hidden = false;
+    await loadBoundariesPage();
+    return;
+  }
+  if (parsed.page === 'admin-accounts') {
+    setHeader('ADMINISTRATION', 'Accounts & access', [{ label: 'Dashboard', href: '/' }, { label: 'Accounts & access' }]);
+    $('#page-admin-accounts').hidden = false;
+    await loadAccountsPage(parsed.tab);
+    return;
+  }
+  if (parsed.page === 'admin-audit') {
+    setHeader('ADMINISTRATION', 'Audit log & integrations', [{ label: 'Dashboard', href: '/' }, { label: 'Audit log' }]);
+    $('#page-admin-audit').hidden = false;
+    await loadAuditPage(parsed.category);
+    return;
+  }
+  if (parsed.page === 'exports') {
+    setHeader('REPORTS', 'Categorized CSV exports', [{ label: 'Dashboard', href: '/' }, { label: 'Reports & exports' }]);
+    $('#page-exports').hidden = false;
+    await renderStaffExportsPage(ticket);
+    return;
+  }
+  if (parsed.page === 'account') {
+    setHeader('ACCOUNT', 'My passkeys & data export', [{ label: 'Dashboard', href: '/' }, { label: 'My account' }]);
+    $('#page-account').hidden = false;
+    await loadAccountPage(parsed.section);
+  }
+}
+
+async function onCourseReady(offering, tab) {
+  courseContext = offering;
+  const courseListLabel = me.role === 'professor' ? 'My teaching' : me.role === 'admin' ? 'Courses' : 'My courses';
+  setHeader('COURSE', `${offering.code} · ${offering.title}`, [
+    { label: 'Dashboard', href: '/' },
+    { label: courseListLabel, href: '/courses' },
+    { label: `${offering.code} (${offering.section})` },
+  ]);
+  if (tab === 'classes') {
+    courseFilter = offering.id;
+    sessionOffset = 0;
+    $('#session-search').value = '';
+    $('#session-scope').value = 'active';
+    await configureSessionForm(offering);
+    $('#sessions-view').hidden = false;
+    await refresh();
+  } else {
+    courseFilter = null;
+    $('#sessions-view').hidden = true;
+    $('#session-pagination')?.remove();
+  }
+}
+
+async function configureSessionForm(offering) {
+  const canCreate = me.role !== 'student' && (!offering || (offering.can_manage && !offering.archived));
+  $('#professor-tools').hidden = !canCreate;
+  $('#professor-field').hidden = me.role !== 'admin' || Boolean(offering);
+  if (me.role === 'admin' && !offering) {
+    await loadAccountChoice('#professor-select', 'professor');
+  }
+  let dateField = $('#class-date');
+  if (!dateField) {
+    dateField = el('input');
+    dateField.id = 'class-date';
+    dateField.name = 'held_on';
+    dateField.type = 'date';
+    $('#session-form').prepend(field('Class date', dateField));
+  }
+  dateField.parentElement.hidden = !offering;
+  dateField.required = Boolean(offering);
+  if (offering) {
+    dateField.min = offering.starts_on;
+    dateField.max = offering.ends_on;
+    const today = new Date();
+    const localDate = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+    dateField.value = localDate >= dateField.min && localDate <= dateField.max ? localDate : dateField.min;
+  }
+}
+
+/* Camera & Student Checkpoint Verification */
 function stopCamera() {
   if (scanner) { scanner.destroy(); scanner = null; }
-  $('#camera-view').hidden = true; $('#stop-camera').hidden = true;
+  $('#camera-view').hidden = true;
+  $('#stop-camera').hidden = true;
 }
 $('#stop-camera').addEventListener('click', stopCamera);
 $('#camera').addEventListener('click', async () => {
   try {
-    stopCamera(); $('#camera-view').hidden = false; $('#stop-camera').hidden = false;
+    stopCamera();
+    $('#camera-view').hidden = false;
+    $('#stop-camera').hidden = false;
     scanner = new QrScanner($('#camera-view'), result => { if (!processing) verifyCheckpoint(result.data); },
       { returnDetailedScanResult: true, preferredCamera: 'environment', maxScansPerSecond: 10 });
     await scanner.start();
@@ -184,10 +617,10 @@ $('#qr-file').addEventListener('change', async event => {
     await verifyCheckpoint(result.data);
   } catch (error) {
     notice(`Could not decode the QR image: ${error.message || error}. Use a sharp screenshot or crop around the complete QR, keeping its white border. No QR was submitted, so expiry has not been checked.`, true);
-  }
-  finally { event.target.value = ''; }
+  } finally { event.target.value = ''; }
 });
 bind('#payload-form', form => verifyCheckpoint(formData(form).qr));
+
 function locationSample() {
   return new Promise((resolve, reject) => {
     if (!navigator.geolocation) return reject(new Error('Location is not available in this browser.'));
@@ -212,7 +645,8 @@ function clearPendingAttempt() {
 async function submitCompletion(submission) {
   $('#attempt-status').textContent = 'Confirming checkpoint…';
   const result = await api(`/attempts/${submission.attemptId}/complete`, {
-    credential: submission.credential, location: submission.location,
+    credential: submission.credential,
+    location: submission.location,
   });
   lastSubmission = null;
   clearPendingAttempt();
@@ -221,8 +655,6 @@ async function submitCompletion(submission) {
   notice(message || attendanceLabel(result.attendance), Boolean(message), Boolean(message));
   $('#attempt-status').textContent = message ? `${message} ${attendanceLabel(result.attendance)}` : attendanceLabel(result.attendance);
   reveal('#attempt-status');
-  if (academic) await academic.start();
-  else await refresh();
 }
 async function finishWithCredential(attempt, credential) {
   let reportedAccuracy, reachingComplete = false;
@@ -237,6 +669,7 @@ async function finishWithCredential(attempt, credential) {
   }
 }
 async function handleAttemptError(error, attempt, allowGestureRetry, reachingComplete = false, reportedAccuracy = undefined) {
+  if (error?.handledAuth) return;
   const message = checkpointLocationFeedback(error.message, error.state, reportedAccuracy);
   const canRetryGesture = allowGestureRetry && attempt && error.passkeyErrorName === 'NotAllowedError'
     && performance.now() < attempt._localDeadlineMs;
@@ -244,7 +677,8 @@ async function handleAttemptError(error, attempt, allowGestureRetry, reachingCom
     pendingAttempt = attempt;
     notice(message, true);
     $('#attempt-status').textContent = `${message} Your scan is still accepted under the original 60-second limit — tap Continue passkey verification to prompt your device again, or cancel to record it for review.`;
-    $('#continue-verify').hidden = false; $('#cancel-attempt').hidden = false;
+    $('#continue-verify').hidden = false;
+    $('#cancel-attempt').hidden = false;
     reveal('#attempt-status');
     return;
   }
@@ -253,13 +687,15 @@ async function handleAttemptError(error, attempt, allowGestureRetry, reachingCom
   notice(message, true);
   if (retryable && lastSubmission) {
     $('#attempt-status').textContent = `${message} Your accepted scan is still open — click Retry verification submission or Check submitted result before the 60-second limit.`;
-    $('#retry-submit').hidden = false; $('#retry-result').hidden = false;
+    $('#retry-submit').hidden = false;
+    $('#retry-result').hidden = false;
   } else {
-    lastSubmission = null; $('#retry-submit').hidden = true;
+    lastSubmission = null;
+    $('#retry-submit').hidden = true;
     $('#attempt-status').textContent = `${message} Verification incomplete. Rescan an open checkpoint or request review.`;
     if (lastAttempt) {
       $('#retry-result').hidden = false;
-      try { await api(`/attempts/${lastAttempt}/failure`, {}); } catch { /* Result lookup handles an uncertain network response. */ }
+      try { await api(`/attempts/${lastAttempt}/failure`, {}); } catch { /* Result lookup handles uncertain network response. */ }
     }
   }
   reveal('#attempt-status');
@@ -267,8 +703,13 @@ async function handleAttemptError(error, attempt, allowGestureRetry, reachingCom
 async function verifyCheckpoint(payload) {
   if (processing) return;
   let attempt = null;
-  processing = true; lastAttempt = null; lastSubmission = null; clearPendingAttempt(); stopCamera();
-  $('#retry-result').hidden = true; $('#retry-submit').hidden = true;
+  processing = true;
+  lastAttempt = null;
+  lastSubmission = null;
+  clearPendingAttempt();
+  stopCamera();
+  $('#retry-result').hidden = true;
+  $('#retry-submit').hidden = true;
   try {
     if (!payload.startsWith('SAT3:')) throw new Error('This is not an attendance QR.');
     $('#attempt-status').textContent = 'Submitting scan…';
@@ -288,9 +729,10 @@ async function verifyCheckpoint(payload) {
 $('#continue-verify')?.addEventListener('click', async () => {
   if (!pendingAttempt || processing) return;
   const attempt = pendingAttempt;
-  processing = true; $('#continue-verify').disabled = true;
+  processing = true;
+  $('#continue-verify').disabled = true;
   try {
-    // Invoke navigator.credentials.get() synchronously inside this user tap (no prior await) for Safari/WebKit compatibility.
+    // Synchronous call inside user click handler preserves transient user activation on Safari/WebKit.
     const credential = await deviceVerify(attempt.options);
     clearPendingAttempt();
     await finishWithCredential(attempt, credential);
@@ -301,22 +743,23 @@ $('#continue-verify')?.addEventListener('click', async () => {
 $('#cancel-attempt')?.addEventListener('click', async () => {
   if (!pendingAttempt || processing) return;
   const attemptId = pendingAttempt.attempt_id;
-  processing = true; clearPendingAttempt();
+  processing = true;
+  clearPendingAttempt();
   try {
     await api(`/attempts/${attemptId}/failure`, {});
     notice('Verification cancelled and recorded for review. No absence was created.', true);
     $('#attempt-status').textContent = 'Verification cancelled and recorded for review. Rescan an open checkpoint or request review.';
     $('#retry-result').hidden = false;
-    if (academic) await academic.start();
-    else await refresh();
-  } catch (error) { notice(error.message, true); }
+  } catch (error) { noticeError(error); }
   finally { processing = false; }
 });
 $('#retry-submit').addEventListener('click', async () => {
   if (!lastSubmission || processing) return;
-  processing = true; $('#retry-submit').disabled = true;
+  processing = true;
+  $('#retry-submit').disabled = true;
   try { await submitCompletion(lastSubmission); }
   catch (error) {
+    if (error?.handledAuth) return;
     const retryable = !error.status || error.status === 429 || error.status >= 500;
     const message = checkpointLocationFeedback(error.message, error.state, lastSubmission?.reportedAccuracy);
     notice(message, true);
@@ -331,84 +774,10 @@ $('#retry-result').addEventListener('click', async () => {
     const result = await api(`/attempts/${lastAttempt}`);
     notice(`${result.status}: ${attendanceLabel(result.attendance)}`);
     if (result.status !== 'OPEN') { lastSubmission = null; $('#retry-submit').hidden = true; }
-    await refresh();
-  } catch (error) { notice(error.message, true); }
+  } catch (error) { noticeError(error); }
 });
 
-async function loadMyCredentials() {
-  const box = $('#my-credentials-list');
-  if (!box) return;
-  const { credentials } = await api('/me/credentials');
-  box.replaceChildren();
-  for (const cred of credentials) {
-    const row = el('div', undefined, 'roster-entry');
-    const title = cred.label || `Passkey ${cred.id.slice(0, 8)}…`;
-    const meta = `${cred.backed_up ? 'Synced' : 'Device-bound'} · ${cred.revoked ? 'Revoked' : 'Active'}${cred.last_used_at ? ' · Last used ' + new Date(cred.last_used_at * 1000).toLocaleString() : ''}`;
-    row.append(el('span', `${title} — ${meta}`));
-    box.append(row);
-  }
-  if (!credentials.length) box.append(el('p', 'No registered passkeys found.'));
-}
-$('#account-privacy-panel')?.addEventListener('toggle', () => {
-  if ($('#account-privacy-panel').open) loadMyCredentials().catch(e => notice(e.message, true));
-});
-$('#export-my-data')?.addEventListener('click', async () => {
-  try {
-    const data = await api('/me/export');
-    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const link = el('a'); link.href = url; link.download = `attendance-data-${me.reference}.json`;
-    link.click(); URL.revokeObjectURL(url);
-    notice('Personal data export downloaded.');
-  } catch (error) { notice(error.message, true); }
-});
-
-async function boot() {
-  try { me = await api('/me'); }
-  catch (error) {
-    if (error.status !== 401) notice(error.message, true);
-    return;
-  }
-  $('#identity').textContent = `${me.name} · ${me.role}`;
-  $('#auth-panel').hidden = true; $('#workspace').hidden = false; $('#logout').hidden = false;
-  $('#student-tools').hidden = me.role !== 'student'; $('#professor-tools').hidden = me.role === 'student';
-  $('#admin-tools').hidden = me.role !== 'admin'; $('#professor-field').hidden = me.role !== 'admin';
-  $('#workspace-title').textContent = me.role === 'student' ? 'My classes' : 'Classroom management';
-  if (me.role === 'admin') await loadAdmin();
-  if (!academic) academic = createAcademicWorkspace({ api, el, field, action, pageControls, notice, confirmAction, user: me, onNavigate: academicNavigate });
-  await academic.start();
-  reveal('#workspace-title');
-}
-async function academicNavigate(state) {
-  hideQR(); selected = null; $('#session-detail').hidden = true;
-  courseContext = state.context || null;
-  courseFilter = state.view === 'existing' ? 'none' : courseContext?.id || null;
-  sessionOffset = 0; $('#session-search').value = ''; $('#session-scope').value = 'active';
-  const showSessions = Boolean(courseFilter) && !state.loading;
-  $('#sessions').hidden = !showSessions;
-  $('#session-scope').parentElement.parentElement.hidden = !showSessions;
-  $('#session-pagination')?.remove();
-  $('#admin-tools').hidden = !(me.role === 'admin' && state.view === 'admin');
-  $('#professor-tools').hidden = !showSessions || me.role === 'student' || Boolean(courseContext && (!courseContext.can_manage || courseContext.archived));
-  $('#professor-field').hidden = me.role !== 'admin' || Boolean(courseContext);
-  let dateField = $('#class-date');
-  if (!dateField) {
-    dateField = el('input'); dateField.id = 'class-date'; dateField.name = 'held_on'; dateField.type = 'date';
-    $('#session-form').prepend(field('Class date', dateField));
-  }
-  dateField.parentElement.hidden = !courseContext; dateField.required = Boolean(courseContext);
-  if (courseContext) {
-    dateField.min = courseContext.starts_on; dateField.max = courseContext.ends_on;
-    const today = new Date();
-    const localDate = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
-    dateField.value = localDate >= dateField.min && localDate <= dateField.max ? localDate : dateField.min;
-  }
-  if (showSessions) {
-    await refresh();
-    if (state.session && me.role !== 'student') await showSession(state.session);
-  } else sessions = [];
-}
-
+/* Admin: Campus Boundaries page (Active read-only summary + clear-after-save form) */
 function toggleBoundaryShape() {
   const shape = $('#boundary-shape')?.value || 'circle';
   const isPoly = shape === 'polygon';
@@ -419,51 +788,196 @@ function toggleBoundaryShape() {
   }
 }
 $('#boundary-shape')?.addEventListener('change', toggleBoundaryShape);
-
-async function loadAdmin(reloadBoundary = true) {
-  await Promise.all([loadAccountChoice('#professor-select', 'professor'), loadAccountChoice('#recovery-user', 'all')]);
-  setupStudentManagement();
-  setupAuditViewer();
-  await renderStudents();
-  if (reloadBoundary) {
-    const { boundary, zones } = await api('/boundary');
-    if (boundary) {
-      $('#boundary-form').elements.zone_key.value = boundary.zone_key || 'campus';
-      $('#boundary-shape').value = boundary.shape || 'circle';
-      if ($('#boundary-advanced')) $('#boundary-advanced').open = boundary.shape === 'polygon' || Boolean(boundary.zone_key && boundary.zone_key !== 'campus');
-      toggleBoundaryShape();
-      for (const key of ['label', 'latitude', 'longitude', 'radius_m', 'accuracy_limit_m']) $('#boundary-form').elements[key].value = boundary[key];
-      if (boundary.polygon) $('#boundary-polygon').value = JSON.stringify(boundary.polygon);
-    }
-    if (zones?.length && $('#boundary-zones')) {
-      $('#boundary-zones').textContent = 'Active zones: ' + zones.map(z => `${z.zone_key} (${z.shape}, ${z.label})`).join(' · ');
-    }
+$('#clear-boundary-form')?.addEventListener('click', () => {
+  const form = $('#boundary-form');
+  form.reset();
+  form.elements.zone_key.value = 'campus';
+  $('#boundary-shape').value = 'circle';
+  $('#boundary-advanced').open = false;
+  toggleBoundaryShape();
+  if ($('#boundary-diagnostic')) $('#boundary-diagnostic').textContent = '';
+  notice('Boundary form cleared.');
+});
+$('#load-active-boundary')?.addEventListener('click', () => {
+  if (!activeBoundary) return;
+  const form = $('#boundary-form');
+  form.elements.label.value = activeBoundary.label || '';
+  form.elements.zone_key.value = activeBoundary.zone_key || 'campus';
+  $('#boundary-shape').value = activeBoundary.shape || 'circle';
+  form.elements.accuracy_limit_m.value = activeBoundary.accuracy_limit_m ?? '';
+  if (activeBoundary.shape === 'polygon') {
+    $('#boundary-polygon').value = activeBoundary.polygon ? JSON.stringify(activeBoundary.polygon) : '';
+    $('#boundary-advanced').open = true;
+  } else {
+    form.elements.latitude.value = activeBoundary.latitude ?? '';
+    form.elements.longitude.value = activeBoundary.longitude ?? '';
+    form.elements.radius_m.value = activeBoundary.radius_m ?? '';
+    $('#boundary-advanced').open = Boolean(activeBoundary.zone_key && activeBoundary.zone_key !== 'campus');
   }
-  if (!$('#boundary-diagnostic')) {
-    const output = el('p'); output.id = 'boundary-diagnostic'; output.setAttribute('role', 'status');
-    const button = action('Check this boundary on this device', async () => {
-      const form = $('#boundary-form');
-      if (!form.reportValidity()) return;
-      const values = formData(form);
-      for (const key of ['latitude', 'longitude', 'radius_m', 'accuracy_limit_m']) values[key] = Number(values[key]);
-      output.textContent = 'Requesting one location sample on this device…';
-      try { output.textContent = boundaryDiagnostic(await locationSample(), values); }
-      catch (error) { output.textContent = error.message; }
-    }, 'quiet');
-    const help = el('p', 'One-time diagnostic on this device using the current circle values. It does not save the boundary, store the location or mark attendance.', 'hint');
-    $('#boundary-form').after(help, button, output);
-    $('#boundary-form').addEventListener('input', () => { output.textContent = 'Boundary form changed. Run the diagnostic again.'; });
+  toggleBoundaryShape();
+  notice('Loaded active boundary values into the form for editing.');
+});
+
+function renderActiveBoundarySummary() {
+  const summary = $('#active-boundary-summary');
+  const zonesBox = $('#boundary-zones-table');
+  const loadBtn = $('#load-active-boundary');
+  summary.replaceChildren();
+  zonesBox.replaceChildren();
+  if (!activeBoundary) {
+    summary.append(el('p', 'No campus boundary has been configured yet. Save a boundary version below before students verify attendance.'));
+    loadBtn.hidden = true;
+    return;
+  }
+  loadBtn.hidden = false;
+  const kv = el('div', undefined, 'kv-grid');
+  const items = [
+    ['Label', activeBoundary.label],
+    ['Zone key', activeBoundary.zone_key || 'campus'],
+    ['Shape', activeBoundary.shape || 'circle'],
+    ['Max uncertainty', `${activeBoundary.accuracy_limit_m} m`],
+  ];
+  if (activeBoundary.shape === 'polygon') {
+    items.push(['Polygon vertices', `${activeBoundary.polygon?.length || 0} points`]);
+  } else {
+    items.push(['Centre', `${activeBoundary.latitude}, ${activeBoundary.longitude}`], ['Radius', `${activeBoundary.radius_m} m`]);
+  }
+  for (const [k, v] of items) {
+    const cell = el('div', undefined, 'kv-item');
+    cell.append(el('span', k, 'kv-label'), el('span', String(v), 'kv-value'));
+    kv.append(cell);
+  }
+  summary.append(kv);
+
+  if (activeZones.length) {
+    const table = el('table');
+    const head = el('tr');
+    for (const h of ['Zone key', 'Label', 'Shape', 'Radius / Points', 'Max uncertainty']) head.append(el('th', h));
+    table.append(head);
+    for (const z of activeZones) {
+      const tr = el('tr');
+      tr.append(
+        el('td', z.zone_key),
+        el('td', z.label),
+        el('td', z.shape),
+        el('td', z.shape === 'polygon' ? `${z.polygon?.length || 0} pts` : `${z.radius_m} m`),
+        el('td', `${z.accuracy_limit_m} m`),
+      );
+      table.append(tr);
+    }
+    const wrap = el('div', undefined, 'table-wrap');
+    wrap.append(table);
+    zonesBox.append(wrap);
   }
 }
+
+function setupBoundaryDiagnostic() {
+  if ($('#boundary-diagnostic')) return;
+  const host = $('#boundary-diagnostic-wrap');
+  const output = el('p');
+  output.id = 'boundary-diagnostic';
+  output.setAttribute('role', 'status');
+  const button = action('Check this boundary on this device', async () => {
+    const form = $('#boundary-form');
+    const raw = formData(form);
+    const hasAnyFormCircle = raw.latitude !== '' || raw.longitude !== '' || raw.radius_m !== '' || raw.accuracy_limit_m !== '';
+    let target, sourceLabel;
+    if (hasAnyFormCircle) {
+      if (!form.reportValidity()) return;
+      target = {
+        latitude: Number(raw.latitude),
+        longitude: Number(raw.longitude),
+        radius_m: Number(raw.radius_m),
+        accuracy_limit_m: Number(raw.accuracy_limit_m),
+      };
+      sourceLabel = 'entered form values';
+    } else if (activeBoundary && activeBoundary.shape !== 'polygon') {
+      target = {
+        latitude: Number(activeBoundary.latitude),
+        longitude: Number(activeBoundary.longitude),
+        radius_m: Number(activeBoundary.radius_m),
+        accuracy_limit_m: Number(activeBoundary.accuracy_limit_m),
+      };
+      sourceLabel = `active saved boundary (${activeBoundary.label})`;
+    } else {
+      notice('Enter circle coordinates in the form or save an active circle boundary first.', true);
+      return;
+    }
+    output.textContent = `Requesting one location sample on this device (${sourceLabel})…`;
+    try { output.textContent = boundaryDiagnostic(await locationSample(), target); }
+    catch (error) { output.textContent = error.message; }
+  }, 'quiet');
+  const help = el('p', 'One-time diagnostic on this device using the entered form values (or the active saved circle boundary if the form is blank). It does not save the boundary, store location, or mark attendance.');
+  const divider = el('details');
+  divider.open = true;
+  divider.append(el('summary', 'Local device location diagnostic'));
+  const body = el('div', undefined, 'details-body stack');
+  body.append(help, el('div', undefined, 'actions'), output);
+  body.querySelector('.actions').append(button);
+  divider.append(body);
+  host.append(divider);
+  $('#boundary-form').addEventListener('input', () => {
+    output.textContent = 'Boundary form changed. Run the diagnostic again.';
+  });
+}
+
+async function loadBoundariesPage() {
+  setupBoundaryDiagnostic();
+  toggleBoundaryShape();
+  const { boundary, zones } = await api('/boundary');
+  activeBoundary = boundary || null;
+  activeZones = zones || [];
+  renderActiveBoundarySummary();
+}
+
+bind('#boundary-form', async form => {
+  const raw = formData(form);
+  const payload = {
+    label: raw.label,
+    zone_key: raw.zone_key || 'campus',
+    shape: raw.shape || 'circle',
+    accuracy_limit_m: Number(raw.accuracy_limit_m),
+  };
+  if (payload.shape === 'polygon') {
+    try { payload.polygon = JSON.parse(raw.polygon); }
+    catch { throw new Error('Polygon must be valid JSON coordinates: [[lat, lon], ...].'); }
+  } else {
+    payload.latitude = Number(raw.latitude);
+    payload.longitude = Number(raw.longitude);
+    payload.radius_m = Number(raw.radius_m);
+  }
+  await api('/boundary', payload);
+  form.reset();
+  form.elements.zone_key.value = 'campus';
+  $('#boundary-shape').value = 'circle';
+  $('#boundary-advanced').open = false;
+  toggleBoundaryShape();
+  if ($('#boundary-diagnostic')) $('#boundary-diagnostic').textContent = '';
+  notice('Boundary version saved. Form cleared; accepted attempts retain their previous boundary.');
+  await loadBoundariesPage();
+});
+
+/* Admin: Accounts & Access page (3 clean sub-tabs) */
+$('#accounts-tabs')?.addEventListener('click', event => {
+  const btn = event.target.closest('[data-accounts-tab]');
+  if (!btn) return;
+  navigate(`/admin/accounts?tab=${encodeURIComponent(btn.dataset.accountsTab)}`).catch(noticeError);
+});
+
 async function loadAccountChoice(selector, role, append = false) {
   const select = $(selector);
+  if (!select) return;
   let state = choiceStates.get(selector);
   if (!state) {
-    const search = el('input'); search.type = 'search'; search.maxLength = 120;
+    const search = el('input');
+    search.type = 'search';
+    search.maxLength = 120;
+    search.placeholder = 'Filter accounts…';
     const more = action('Load more accounts', () => loadAccountChoice(selector, role, true), 'quiet');
     const label = field(role === 'professor' ? 'Find professor' : 'Find recovery account', search);
     select.parentElement.after(label, more);
-    state = { search, more, next: 0, sequence: 0 }; choiceStates.set(selector, state);
+    state = { search, more, next: 0, sequence: 0 };
+    choiceStates.set(selector, state);
     search.addEventListener('input', debounce(() => loadAccountChoice(selector, role)));
   }
   const sequence = ++state.sequence, previous = select.value;
@@ -471,67 +985,107 @@ async function loadAccountChoice(selector, role, append = false) {
   if (sequence !== state.sequence) return;
   if (!append) select.replaceChildren();
   for (const user of data.users) {
-    const option = el('option', `${user.reference} · ${user.name}`); option.value = user.id; select.append(option);
+    const option = el('option', `${user.reference} · ${user.name}`);
+    option.value = user.id;
+    select.append(option);
   }
   if ([...select.options].some(option => option.value === previous)) select.value = previous;
-  state.next = data.page?.next_offset || 0; state.more.hidden = !data.page?.has_more;
+  state.next = data.page?.next_offset || 0;
+  state.more.hidden = !data.page?.has_more;
 }
+
 function setupStudentManagement() {
   if ($('#student-management')) return;
-  const panel = el('article', undefined, 'card'); panel.id = 'student-management';
-  panel.append(el('h2', 'Account access & passkeys'), el('p', 'Deactivation blocks access across all classes and cancels unfinished attempts. Attendance history is retained. Reactivation requires a fresh sign-in.'));
-  const roleFilter = el('select'); roleFilter.id = 'account-role-scope';
+  const panel = el('article', undefined, 'card');
+  panel.id = 'student-management';
+  panel.append(
+    el('h2', 'Account access & passkeys'),
+    el('p', 'Deactivation blocks access across all classes and cancels unfinished attempts. Attendance history is retained. Reactivation requires a fresh sign-in.'),
+  );
+  const roleFilter = el('select');
+  roleFilter.id = 'account-role-scope';
   for (const [value, label] of [['student', 'Students'], ['professor', 'Professors'], ['admin', 'Administrators'], ['all', 'All roles']]) {
-    const opt = el('option', label); opt.value = value; roleFilter.append(opt);
+    const opt = el('option', label);
+    opt.value = value;
+    roleFilter.append(opt);
   }
-  const filter = el('select'); filter.id = 'student-scope';
+  const filter = el('select');
+  filter.id = 'student-scope';
   for (const [value, label] of [['active', 'Active accounts'], ['inactive', 'Inactive accounts'], ['all', 'All statuses']]) {
-    const option = el('option', label); option.value = value; filter.append(option);
+    const option = el('option', label);
+    option.value = value;
+    filter.append(option);
   }
-  const search = el('input'); search.type = 'search'; search.id = 'student-search';
+  const search = el('input');
+  search.type = 'search';
+  search.id = 'student-search';
+  search.placeholder = 'Search by name or reference';
   const controls = el('div', undefined, 'form-row');
   controls.append(field('Role', roleFilter), field('Status view', filter), field('Search name or reference', search));
-  const list = el('div'); list.id = 'student-list';
-  panel.append(controls, list); $('#admin-tools').append(panel);
+  const list = el('div');
+  list.id = 'student-list';
+  panel.append(controls, list);
+  $('#accounts-tab-directory').append(panel);
   const reload = () => { studentOffset = 0; return renderStudents(); };
-  roleFilter.addEventListener('change', () => reload().catch(error => notice(error.message, true)));
-  filter.addEventListener('change', () => reload().catch(error => notice(error.message, true)));
+  roleFilter.addEventListener('change', () => reload().catch(noticeError));
+  filter.addEventListener('change', () => reload().catch(noticeError));
   search.addEventListener('input', debounce(reload));
 }
+
 async function renderStudents() {
   const sequence = ++studentRequest;
   const role = $('#account-role-scope')?.value || 'student';
-  const scope = $('#student-scope').value, query = $('#student-search').value.trim().toLowerCase();
+  const scope = $('#student-scope').value;
+  const query = $('#student-search').value.trim().toLowerCase();
   const result = await api(`/users?role=${role}&active=${scope}&q=${encodeURIComponent(query)}&limit=25&offset=${studentOffset}`);
   if (sequence !== studentRequest) return;
   managedStudents = result.users;
-  const list = $('#student-list'); list.replaceChildren();
+  const list = $('#student-list');
+  list.replaceChildren();
   for (const account of managedStudents) {
     const row = el('article', undefined, 'card');
-    row.append(el('h3', `${account.name} (${account.reference})`), el('span', `${account.role} · ${account.active ? 'Active' : 'Inactive'}`, 'badge'));
-    const reason = el('input'); reason.maxLength = 300;
+    const head = el('div', undefined, 'actions');
+    head.append(el('h3', `${account.name} (${account.reference})`), el('span', `${account.role} · ${account.active ? 'Active' : 'Inactive'}`, account.active ? 'badge' : 'badge pending'));
+    row.append(head);
+    const reason = el('input');
+    reason.maxLength = 300;
     reason.value = reasonDrafts.get(account.id) || '';
     reason.addEventListener('input', () => reasonDrafts.set(account.id, reason.value));
-    row.append(field(`Reason for changing ${account.reference} status`, reason));
+    const statusRow = el('div', undefined, 'form-row');
     const btnLabel = account.role === 'student'
       ? (account.active ? 'Deactivate student' : 'Reactivate student')
       : (account.active ? 'Deactivate account' : 'Reactivate account');
-    row.append(action(btnLabel, async () => {
-      if (!reason.value.trim()) { notice('Enter a reason for this account status change.', true); reason.focus(); return; }
-      const explanation = account.active ? 'This ends their access across all classes and cancels unfinished attempts. History is retained.' : 'The person must sign in again. Previous sessions and cancelled attempts stay invalid.';
-      if (!await confirmAction(`${account.active ? 'Deactivate' : 'Reactivate'} ${account.reference}? ${explanation}`)) return;
-      await api(`/users/${account.id}/status`, { active: !account.active, reason: reason.value });
-      reasonDrafts.delete(account.id);
-      notice(`Account ${account.active ? 'deactivated' : 'reactivated'}. History preserved.`);
-      await loadAdmin(false); reveal('#student-management');
-    }, account.active ? 'danger' : 'quiet'));
-    const credPanel = el('details'); credPanel.append(el('summary', 'Passkeys & rename'));
-    const renameIn = el('input'); renameIn.value = account.name; renameIn.maxLength = 120;
-    credPanel.append(field('Display name', renameIn), action('Save name', async () => {
+    statusRow.append(
+      field(`Reason for changing ${account.reference} status`, reason),
+      action(btnLabel, async () => {
+        if (!reason.value.trim()) { notice('Enter a reason for this account status change.', true); reason.focus(); return; }
+        const explanation = account.active
+          ? 'This ends their access across all classes and cancels unfinished attempts. History is retained.'
+          : 'The person must sign in again. Previous sessions and cancelled attempts stay invalid.';
+        if (!await confirmAction(`${account.active ? 'Deactivate' : 'Reactivate'} ${account.reference}? ${explanation}`)) return;
+        await api(`/users/${account.id}/status`, { active: !account.active, reason: reason.value });
+        reasonDrafts.delete(account.id);
+        notice(`Account ${account.active ? 'deactivated' : 'reactivated'}. History preserved.`);
+        await renderStudents();
+      }, account.active ? 'danger' : 'quiet'),
+    );
+    row.append(statusRow);
+
+    const credPanel = el('details');
+    credPanel.append(el('summary', 'Passkeys & rename'));
+    const credBody = el('div', undefined, 'details-body stack');
+    const renameIn = el('input');
+    renameIn.value = account.name;
+    renameIn.maxLength = 120;
+    const renameRow = el('div', undefined, 'form-row');
+    renameRow.append(field('Display name', renameIn), action('Save name', async () => {
       await api(`/users/${account.id}/edit`, { name: renameIn.value });
-      notice('Display name updated.'); await loadAdmin(false);
+      notice('Display name updated.');
+      await renderStudents();
     }, 'quiet'));
-    const credBox = el('div'); credPanel.append(credBox);
+    const credBox = el('div');
+    credBody.append(renameRow, credBox);
+    credPanel.append(credBody);
     credPanel.addEventListener('toggle', async () => {
       if (!credPanel.open) return;
       try {
@@ -540,67 +1094,362 @@ async function renderStudents() {
         for (const cred of credentials) {
           const item = el('div', undefined, 'roster-entry');
           item.append(el('span', `${cred.label || cred.id.slice(0, 10) + '…'} · ${cred.backed_up ? 'Synced' : 'Device-bound'} · ${cred.revoked ? 'Revoked' : 'Active'}`));
-          if (!cred.revoked) item.append(action('Revoke key', async () => {
-            if (!await confirmAction(`Revoke this single passkey for ${account.reference}? Other passkeys stay active.`)) return;
-            await api(`/users/${account.id}/credentials/${encodeURIComponent(cred.id)}/revoke`, { reason: 'Administrator individual credential revocation' });
-            notice('Passkey revoked.'); credPanel.open = false;
-          }, 'danger'));
+          if (!cred.revoked) {
+            item.append(action('Revoke key', async () => {
+              if (!await confirmAction(`Revoke this single passkey for ${account.reference}? Other passkeys stay active.`)) return;
+              await api(`/users/${account.id}/credentials/${encodeURIComponent(cred.id)}/revoke`, { reason: 'Administrator individual credential revocation' });
+              notice('Passkey revoked.');
+              credPanel.open = false;
+            }, 'danger'));
+          }
           credBox.append(item);
         }
         if (!credentials.length) credBox.append(el('p', 'No passkeys registered.'));
-      } catch (e) { notice(e.message, true); }
+      } catch (error) { noticeError(error); }
     });
     row.append(credPanel);
     list.append(row);
   }
-  if (!list.childElementCount) list.append(el('p', 'No students match this view.'));
+  if (!list.childElementCount) list.append(el('p', 'No accounts match this view.'));
   list.append(pageControls(result.page, offset => { studentOffset = offset; return renderStudents(); }, 'accounts'));
 }
 
-function setupAuditViewer() {
-  if ($('#audit-panel')) return;
-  const panel = el('article', undefined, 'card'); panel.id = 'audit-panel';
-  panel.append(el('h2', 'Audit log & integration status'));
-  const intStatus = el('p', ''); intStatus.id = 'integrations-status';
-  const form = el('form', undefined, 'form-row');
-  const actionInput = el('input'); actionInput.id = 'audit-action'; actionInput.placeholder = 'Exact action (e.g. ATTENDANCE_REVIEWED)';
-  const searchInput = el('input'); searchInput.id = 'audit-search'; searchInput.type = 'search'; searchInput.placeholder = 'Search details or target';
-  const submit = el('button', 'Filter audit', 'quiet'); submit.type = 'submit';
-  form.append(field('Action filter', actionInput), field('Search audit', searchInput), submit);
-  const box = el('div'); box.id = 'audit-list';
-  panel.append(intStatus, form, box);
-  $('#admin-tools').append(panel);
-  async function loadAudit(offset = 0) {
-    auditOffset = offset;
-    const qs = new URLSearchParams({ limit: '25', offset: String(offset), q: searchInput.value });
-    if (actionInput.value.trim()) qs.set('action', actionInput.value.trim());
-    const [res, status] = await Promise.all([api('/audit?' + qs), api('/integrations/status')]);
-    intStatus.textContent = `OIDC SSO: ${status.oidc_sso.enabled ? 'Configured' : 'Disabled'} · LTI 1.3: ${status.lti_1_3.enabled ? 'Configured' : 'Disabled'}`;
-    box.replaceChildren();
+async function loadAccountsPage(tab = 'provision') {
+  const activeTab = ['provision', 'directory', 'recovery'].includes(tab) ? tab : 'provision';
+  for (const btn of document.querySelectorAll('#accounts-tabs [data-accounts-tab]')) {
+    btn.classList.toggle('active', btn.dataset.accountsTab === activeTab);
+  }
+  $('#accounts-tab-provision').hidden = activeTab !== 'provision';
+  $('#accounts-tab-directory').hidden = activeTab !== 'directory';
+  $('#accounts-tab-recovery').hidden = activeTab !== 'recovery';
+  if (activeTab === 'directory') {
+    setupStudentManagement();
+    await renderStudents();
+  } else if (activeTab === 'recovery') {
+    await loadAccountChoice('#recovery-user', 'all');
+  }
+}
+
+function showInvitation(result, targetSelector = '#invitation-result') {
+  const box = $(targetSelector);
+  box.hidden = false;
+  const mins = Math.round((result.expires_in || 900) / 60);
+  box.textContent = `Single-use invitation (${mins} minutes): ${result.invitation}. Deliver directly after identity checking.`;
+  reveal(targetSelector);
+}
+bind('#user-form', async form => {
+  const data = formData(form);
+  if (data.ttl_seconds) data.ttl_seconds = Number(data.ttl_seconds);
+  showInvitation(await api('/users', data), '#invitation-result');
+  form.reset();
+  notice('Account provisioned. Deliver the invitation securely.');
+});
+bind('#bulk-user-form', async form => {
+  const data = formData(form);
+  const res = await api('/users/bulk', {
+    csv: data.csv,
+    ttl_seconds: Number(data.ttl_seconds || 86400),
+    skip_existing: form.elements.skip_existing.checked,
+  });
+  const lines = res.created.map(item => `${item.reference} (${item.role}): ${item.invitation}`);
+  if (res.skipped.length) lines.push('Skipped existing: ' + res.skipped.join(', '));
+  $('#bulk-invitation-result').hidden = false;
+  $('#bulk-invitation-result').textContent = lines.join('\n') || 'No new accounts created.';
+  form.reset();
+  notice(`Provisioned ${res.created.length} account(s). Deliver invitations securely.`);
+});
+bind('#recovery-form', async form => {
+  const data = formData(form);
+  const isAddDevice = data.mode === 'invite-device';
+  if (!await confirmAction(isAddDevice
+    ? 'Issue an additional-device invitation? Existing passkeys remain active.'
+    : 'Revoke existing passkeys and sessions for this account?')) return;
+  data.identity_checked = form.elements.identity_checked.checked;
+  const endpoint = isAddDevice ? `/users/${data.user_id}/invite-device` : `/users/${data.user_id}/recover`;
+  showInvitation(await api(endpoint, data), '#recovery-invitation-result');
+  notice(isAddDevice ? 'Additional-device invitation issued.' : 'Recovery invitation issued after identity recheck.');
+});
+
+/* Admin: Categorized Audit Log & Integration Status (/admin/audit) */
+function formatAuditDetails(raw) {
+  if (!raw) return '—';
+  try {
+    const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    if (!parsed || typeof parsed !== 'object') return String(raw);
+    const parts = Object.entries(parsed)
+      .filter(([, v]) => v !== null && v !== undefined && v !== '')
+      .map(([k, v]) => `${k.replaceAll('_', ' ')}: ${typeof v === 'object' ? JSON.stringify(v) : v}`);
+    return parts.join(' · ') || '—';
+  } catch {
+    return String(raw);
+  }
+}
+
+async function loadAuditPage(category = 'all') {
+  auditCategory = category || 'all';
+  const container = $('#page-admin-audit');
+  if (!$('#audit-panel')) {
+    const intCard = el('article', undefined, 'card');
+    intCard.append(el('h2', 'Integration status'));
+    const intBox = el('div', undefined, 'actions');
+    intBox.id = 'integrations-status';
+    intCard.append(intBox);
+
+    const panel = el('article', undefined, 'card');
+    panel.id = 'audit-panel';
+    panel.append(el('h2', 'Categorized audit log'), el('p', 'Filter events by category, action, or search term. Records are paginated at 25 entries per page.'));
+    const tabBar = el('div', undefined, 'tab-bar');
+    tabBar.id = 'audit-category-tabs';
+    tabBar.setAttribute('role', 'tablist');
+
+    const form = el('form', undefined, 'form-row');
+    const actionInput = el('input');
+    actionInput.id = 'audit-action';
+    actionInput.placeholder = 'Exact action (e.g. ATTENDANCE_REVIEWED)';
+    const searchInput = el('input');
+    searchInput.id = 'audit-search';
+    searchInput.type = 'search';
+    searchInput.placeholder = 'Search details or target';
+    const submit = el('button', 'Filter audit', 'quiet');
+    submit.type = 'submit';
+    form.append(field('Action filter', actionInput), field('Search audit', searchInput), submit);
+    const box = el('div');
+    box.id = 'audit-list';
+    panel.append(tabBar, form, box);
+    container.append(intCard, panel);
+
+    form.addEventListener('submit', e => {
+      e.preventDefault();
+      fetchAudit(0).catch(noticeError);
+    });
+  }
+  await fetchAudit(0);
+}
+
+async function fetchAudit(offset = 0) {
+  auditOffset = offset;
+  const qs = new URLSearchParams({
+    limit: '25',
+    offset: String(offset),
+    category: auditCategory,
+    q: $('#audit-search')?.value || '',
+  });
+  const exactAction = $('#audit-action')?.value?.trim();
+  if (exactAction) qs.set('action', exactAction);
+  const [res, status] = await Promise.all([api('/audit?' + qs), api('/integrations/status')]);
+
+  const intBox = $('#integrations-status');
+  intBox.replaceChildren(
+    el('span', `OIDC SSO: ${status.oidc_sso.enabled ? 'Configured' : 'Disabled'}`, status.oidc_sso.enabled ? 'badge' : 'badge neutral'),
+    el('span', `IMS LTI 1.3: ${status.lti_1_3.enabled ? 'Configured' : 'Disabled'}`, status.lti_1_3.enabled ? 'badge' : 'badge neutral'),
+  );
+
+  const tabBar = $('#audit-category-tabs');
+  tabBar.replaceChildren();
+  const counts = res.category_counts || {};
+  for (const key of ['all', ...(res.categories || Object.keys(AUDIT_CATEGORY_LABELS).filter(k => k !== 'all'))]) {
+    const label = `${AUDIT_CATEGORY_LABELS[key] || key} (${counts[key] ?? 0})`;
+    const btn = action(label, () => navigate(`/admin/audit?category=${encodeURIComponent(key)}`), `tab-btn${auditCategory === key ? ' active' : ''}`);
+    tabBar.append(btn);
+  }
+
+  const box = $('#audit-list');
+  box.replaceChildren();
+  const table = el('table');
+  const head = el('tr');
+  for (const h of ['Time', 'Category', 'Actor', 'Action', 'Target', 'Details']) head.append(el('th', h));
+  table.append(head);
+  for (const row of res.audit) {
+    const tr = el('tr');
+    const catCell = el('td');
+    catCell.append(el('span', AUDIT_CATEGORY_LABELS[row.category] || row.category || 'other', 'badge neutral'));
+    const detailCell = el('td', formatAuditDetails(row.details), 'details-cell');
+    tr.append(
+      el('td', new Date(row.created_at * 1000).toLocaleString()),
+      catCell,
+      el('td', row.actor_reference || row.actor_id || 'operator/system'),
+      el('td', row.action),
+      el('td', row.target),
+      detailCell,
+    );
+    table.append(tr);
+  }
+  const wrap = el('div', undefined, 'table-wrap');
+  wrap.append(table);
+  box.append(wrap);
+  if (!res.audit.length) box.append(el('p', 'No audit entries match this category or filter.'));
+  box.append(pageControls(res.page, fetchAudit, 'audit entries'));
+}
+
+/* Staff: Categorized Reports & CSV Exports (/exports) */
+async function renderStaffExportsPage(ticket) {
+  const container = $('#page-exports');
+  container.replaceChildren();
+  const grid = el('div', undefined, 'grid two');
+  container.append(grid);
+
+  const courseCard = el('article', undefined, 'card');
+  courseCard.append(el('h2', 'Course attendance registers (CSV)'), el('p', 'Formula-safe attendance matrix across all classes in a course offering.'));
+  const courseList = el('div');
+  courseCard.append(courseList);
+  grid.append(courseCard);
+
+  const sessionCard = el('article', undefined, 'card');
+  sessionCard.append(el('h2', 'Class session attendance sheets (CSV)'), el('p', 'Formula-safe checkpoint, state, timing, and review report for a single class.'));
+  const sessionList = el('div');
+  sessionCard.append(sessionList);
+  grid.append(sessionCard);
+
+  async function loadCourseExports(offset = 0) {
+    const data = await api(`/offerings?limit=15&offset=${offset}&scope=all`);
+    if (ticket !== routeGeneration) return;
+    courseList.replaceChildren();
+    for (const o of data.offerings) {
+      const row = el('div', undefined, 'roster-entry');
+      row.append(el('span', `${o.code} · ${o.title} (${o.semester_label}, Sec ${o.section})`));
+      const link = el('a', 'Download CSV', 'button-link quiet');
+      link.href = `/api/v3/offerings/${encodeURIComponent(o.id)}/register.csv`;
+      row.append(link);
+      courseList.append(row);
+    }
+    if (!data.offerings.length) courseList.append(el('p', 'No course offerings available for export.'));
+    courseList.append(pageControls(data.page, loadCourseExports, 'courses'));
+  }
+
+  async function loadSessionExports(offset = 0) {
+    const data = await api(`/sessions?limit=15&offset=${offset}&scope=all`);
+    if (ticket !== routeGeneration) return;
+    sessionList.replaceChildren();
+    for (const s of data.sessions) {
+      const row = el('div', undefined, 'roster-entry');
+      const meta = `${s.held_on ? s.held_on + ' · ' : ''}${s.title}${s.course ? ' (' + s.course.code + ')' : ''}`;
+      row.append(el('span', meta));
+      const link = el('a', 'Download CSV', 'button-link quiet');
+      link.href = `/api/v3/sessions/${encodeURIComponent(s.id)}/attendance.csv`;
+      row.append(link);
+      sessionList.append(row);
+    }
+    if (!data.sessions.length) sessionList.append(el('p', 'No class sessions available for export.'));
+    sessionList.append(pageControls(data.page, loadSessionExports, 'sessions'));
+  }
+
+  await Promise.all([loadCourseExports(0), loadSessionExports(0)]);
+}
+
+/* All roles: My Passkeys & Categorized Personal Data Export (/account) */
+$('#export-category-tabs')?.addEventListener('click', event => {
+  const btn = event.target.closest('[data-export-section]');
+  if (!btn) return;
+  activeExportSection = btn.dataset.exportSection;
+  renderExportPreview();
+});
+$('#export-my-data')?.addEventListener('click', async () => {
+  try {
+    const data = await api('/me/export');
+    cachedExportData = data;
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = el('a');
+    link.href = url;
+    link.download = `attendance-data-${me.reference}.json`;
+    link.click();
+    URL.revokeObjectURL(url);
+    notice('Complete personal data archive (JSON) downloaded.');
+  } catch (error) { noticeError(error); }
+});
+
+function renderExportPreview() {
+  for (const btn of document.querySelectorAll('#export-category-tabs [data-export-section]')) {
+    btn.classList.toggle('active', btn.dataset.exportSection === activeExportSection);
+  }
+  const csvLink = $('#export-section-csv');
+  if (csvLink) csvLink.href = `/api/v3/me/export?section=${encodeURIComponent(activeExportSection)}&format=csv`;
+  const box = $('#my-export-preview');
+  box.replaceChildren();
+  if (!cachedExportData) return;
+
+  if (activeExportSection === 'profile') {
+    const p = cachedExportData.profile;
+    const kv = el('div', undefined, 'kv-grid');
+    for (const [k, v] of [['Reference', p.reference], ['Name', p.name], ['Role', p.role], ['Status', p.active ? 'Active' : 'Inactive'], ['Created', new Date(p.created_at * 1000).toLocaleString()]]) {
+      const item = el('div', undefined, 'kv-item');
+      item.append(el('span', k, 'kv-label'), el('span', String(v), 'kv-value'));
+      kv.append(item);
+    }
+    box.append(kv);
+    return;
+  }
+
+  const table = el('table');
+  const head = el('tr');
+  let rows = [];
+  if (activeExportSection === 'sessions') {
+    for (const h of ['Date', 'Class', 'Checkpoints', 'Result', 'Review']) head.append(el('th', h));
+    rows = (cachedExportData.sessions || []).map(s => [
+      s.held_on || '—', s.title, s.attendance.checkpoints.join(' + ') || '—',
+      attendanceLabel(s.attendance), s.review_request ? `${s.review_request.reason.replaceAll('_', ' ')} (${s.review_request.open ? 'Open' : 'Resolved'})` : '—',
+    ]);
+  } else if (activeExportSection === 'courses') {
+    for (const h of ['Semester', 'Course', 'Section', 'Membership']) head.append(el('th', h));
+    rows = (cachedExportData.course_enrolments || []).map(c => [
+      c.semester, `${c.code} · ${c.title}`, c.section, c.active ? 'Enrolled' : 'Withdrawn',
+    ]);
+  } else if (activeExportSection === 'attempts') {
+    for (const h of ['Stage', 'Accepted', 'Status', 'Outcome', 'Geofence']) head.append(el('th', h));
+    rows = (cachedExportData.attempt_outcomes || []).map(a => [
+      a.stage, new Date(a.accepted_at * 1000).toLocaleString(), a.status, a.outcome || '—', a.geofence_result || '—',
+    ]);
+  } else if (activeExportSection === 'credentials') {
+    for (const h of ['Label', 'Type', 'Status', 'Created', 'Last used']) head.append(el('th', h));
+    rows = (cachedExportData.credentials || []).map(c => [
+      c.label || `Passkey ${c.id.slice(0, 8)}…`, c.backed_up ? 'Synced' : 'Device-bound',
+      c.revoked ? 'Revoked' : 'Active', new Date(c.created_at * 1000).toLocaleString(),
+      c.last_used_at ? new Date(c.last_used_at * 1000).toLocaleString() : 'Never',
+    ]);
+  }
+  table.append(head);
+  for (const vals of rows) {
+    const tr = el('tr');
+    for (const v of vals) tr.append(el('td', String(v)));
+    table.append(tr);
+  }
+  const wrap = el('div', undefined, 'table-wrap');
+  wrap.append(table);
+  box.append(wrap);
+  if (!rows.length) box.append(el('p', 'No records in this category.'));
+}
+
+async function loadAccountPage(section = 'sessions') {
+  activeExportSection = ['sessions', 'courses', 'attempts', 'credentials', 'profile'].includes(section) ? section : 'sessions';
+  const [credRes, exportRes] = await Promise.all([api('/me/credentials'), api('/me/export')]);
+  cachedExportData = exportRes;
+  const credBox = $('#my-credentials-list');
+  credBox.replaceChildren();
+  if (credRes.credentials.length) {
     const table = el('table');
     const head = el('tr');
-    for (const h of ['Time', 'Actor', 'Action', 'Target', 'Details']) head.append(el('th', h));
+    for (const h of ['Device label', 'Type', 'Status', 'Last used']) head.append(el('th', h));
     table.append(head);
-    for (const row of res.audit) {
+    for (const c of credRes.credentials) {
       const tr = el('tr');
       tr.append(
-        el('td', new Date(row.created_at * 1000).toLocaleString()),
-        el('td', row.actor_reference || row.actor_id || 'operator/system'),
-        el('td', row.action),
-        el('td', row.target),
-        el('td', row.details),
+        el('td', c.label || `Passkey ${c.id.slice(0, 8)}…`),
+        el('td', c.backed_up ? 'Synced' : 'Device-bound'),
+        el('td', c.revoked ? 'Revoked' : 'Active'),
+        el('td', c.last_used_at ? new Date(c.last_used_at * 1000).toLocaleString() : 'Not yet recorded'),
       );
       table.append(tr);
     }
-    const wrap = el('div', undefined, 'table-wrap'); wrap.append(table);
-    box.append(wrap);
-    if (!res.audit.length) box.append(el('p', 'No audit entries match this filter.'));
-    box.append(pageControls(res.page, loadAudit, 'audit entries'));
+    const wrap = el('div', undefined, 'table-wrap');
+    wrap.append(table);
+    credBox.append(wrap);
+  } else {
+    credBox.append(el('p', 'No registered passkeys found.'));
   }
-  form.addEventListener('submit', e => { e.preventDefault(); loadAudit(0).catch(err => notice(err.message, true)); });
-  loadAudit(0).catch(() => {});
+  renderExportPreview();
 }
 
+/* Sessions list & Dedicated Session Detail page (/sessions, /sessions/<id>) */
 async function refresh() {
   if (!me || !courseFilter) return;
   const sequence = ++refreshSequence;
@@ -613,17 +1462,21 @@ async function refresh() {
     renderSessions();
     $('#session-pagination')?.remove();
     const pager = pageControls(result.page, offset => { sessionOffset = offset; return refresh(); }, 'sessions');
-    pager.id = 'session-pagination'; $('#sessions').after(pager);
+    pager.id = 'session-pagination';
+    $('#sessions').after(pager);
   } finally { refreshRequests--; }
 }
+
 function renderSessions() {
-  const container = $('#sessions'); container.replaceChildren();
+  const container = $('#sessions');
+  container.replaceChildren();
   for (const session of sessions) {
-    const card = el('article', undefined, 'card'); card.append(el('span', 'CLASS SESSION', 'step'), el('h2', session.title));
+    const card = el('article', undefined, 'card session-card');
+    card.append(el('span', 'CLASS SESSION', 'step'), el('h3', session.title));
     if (session.held_on) card.append(el('p', session.held_on, 'session-meta'));
-    if (session.course) card.append(el('p', `${session.course.code} | ${session.course.semester_label} | ${session.course.section}`, 'session-meta'));
+    if (session.course) card.append(el('p', `${session.course.code} · ${session.course.semester_label} · Section ${session.course.section}`, 'session-meta'));
     if (session.cancelled) card.append(el('span', 'Cancelled', 'badge pending'));
-    if (session.archived_at != null) card.append(el('span', 'Archived · history retained', 'badge'));
+    if (session.archived_at != null) card.append(el('span', 'Archived · history retained', 'badge neutral'));
     for (const stage of ['START', 'END']) {
       const window = session.windows.find(w => w.stage === stage);
       card.append(el('p', `${stage}: ${window?.open ? 'Open until ' + new Date(window.closes_at * 1000).toLocaleTimeString() : 'Closed or not yet open'}`, 'session-meta'));
@@ -636,51 +1489,78 @@ function renderSessions() {
           ? `Review requested (${rr.reason.replaceAll('_', ' ')}) · awaiting staff review`
           : `Review request resolved (${rr.reason.replaceAll('_', ' ')})`, 'session-meta'));
       }
-      const reason = el('select'); reason.setAttribute('aria-label', `Review reason for ${session.title}`);
+      const reason = el('select');
+      reason.setAttribute('aria-label', `Review reason for ${session.title}`);
       for (const [value, label] of [['TECHNICAL_ISSUE', 'Technical problem'], ['DISPUTED_RESULT', 'Dispute attendance'], ['OTHER', 'Other review']]) {
-        const option = el('option', label); option.value = value; reason.append(option);
+        const option = el('option', label);
+        option.value = value;
+        reason.append(option);
       }
       const requestBtn = action('Request review', async () => {
-        await api(`/sessions/${session.id}/review-request`, { reason: reason.value }); notice('Review requested.'); await refresh();
+        await api(`/sessions/${session.id}/review-request`, { reason: reason.value });
+        notice('Review requested.');
+        await refresh();
       }, 'quiet');
-      const box = el('div', undefined, 'review-row'); box.append(reason, requestBtn); card.append(box);
-    } else card.append(action('Manage session', () => showSession(session.id)));
+      const box = el('div', undefined, 'review-row');
+      box.append(reason, requestBtn);
+      card.append(box);
+    } else {
+      const footer = el('div', undefined, 'card-footer actions');
+      footer.append(action('Manage session', () => navigate(`/sessions/${encodeURIComponent(session.id)}`)));
+      card.append(footer);
+    }
     container.append(card);
   }
-  if (!container.childElementCount) container.append(el('p', 'No sessions match this view.'));
+  if (!container.childElementCount) {
+    const empty = el('article', undefined, 'card');
+    empty.append(el('p', 'No sessions match this view.'));
+    container.append(empty);
+  }
 }
+
 $('#session-search').addEventListener('input', debounce(() => { sessionOffset = 0; return refresh(); }));
 $('#session-scope').addEventListener('change', () => {
   sessionOffset = 0;
-  hideQR(); selected = null; $('#session-detail').hidden = true;
-  refresh().catch(error => notice(error.message, true));
+  refresh().catch(noticeError);
 });
 $('#refresh').addEventListener('click', () => {
   const op = (!($('#qr-display').hidden) && selected && me?.role !== 'student')
     ? loadRoster(selected)
-    : (academic ? academic.start() : refresh());
-  op.catch(error => notice(error.message, true));
+    : renderRoute();
+  op.catch(noticeError);
 });
-function action(label, handler, className = '') {
-  const button = el('button', label, className); button.type = 'button';
-  button.addEventListener('click', async () => {
-    button.disabled = true; try { await handler(); } catch (error) { notice(error.message, true); } finally { button.disabled = false; }
-  }); return button;
-}
-function field(label, input) { const node = el('label', label); node.append(input); return node; }
+
 async function showSession(id) {
-  selected = id; await refresh();
-  const session = sessions.find(s => s.id === id) || (await api(`/sessions/${id}`)).sessions[0]; if (!session) return;
-  academic?.sessionLink(id);
-  $('#session-detail').hidden = false; $('#detail-title').textContent = `${session.held_on ? session.held_on + ' | ' : ''}${session.title}`;
-  const controls = $('#detail-controls'); controls.replaceChildren();
+  selected = id;
+  const res = await api(`/sessions/${encodeURIComponent(id)}`);
+  if (Number.isFinite(res.server_time)) lastServerTime = res.server_time;
+  const session = res.sessions?.[0];
+  if (!session) {
+    notice('Session not found.', true);
+    return navigate('/sessions', { replace: true });
+  }
+  const parentHref = session.offering_id ? `/courses/${encodeURIComponent(session.offering_id)}` : '/sessions';
+  const parentLabel = session.course ? `${session.course.code} (${session.course.section})` : 'Existing sessions';
+  const crumbs = [{ label: 'Dashboard', href: '/' }];
+  if (session.course) crumbs.push({ label: me.role === 'professor' ? 'My teaching' : 'Courses', href: '/courses' });
+  crumbs.push({ label: parentLabel, href: parentHref }, { label: session.title });
+  setHeader('CLASS SESSION', `${session.held_on ? session.held_on + ' | ' : ''}${session.title}`, crumbs);
+
+  $('#session-detail').hidden = false;
+  $('#detail-title').textContent = `${session.held_on ? session.held_on + ' | ' : ''}${session.title}`;
+  $('#close-detail').textContent = session.offering_id ? 'Back to course' : 'Back to sessions';
+  $('#close-detail').dataset.backHref = parentHref;
+
+  const controls = $('#detail-controls');
+  controls.replaceChildren();
   const archived = session.archived_at != null;
   const topActions = el('div', undefined, 'actions');
   topActions.append(action(archived ? 'Restore session' : 'Archive session', async () => {
-    if (!await confirmAction(archived ? 'Restore this session? Old windows and QR codes will stay closed.' : 'Archive this session and preserve its records? Close checkpoints and let accepted attempts finish first.')) return;
+    if (!await confirmAction(archived
+      ? 'Restore this session? Old windows and QR codes will stay closed.'
+      : 'Archive this session and preserve its records? Close checkpoints and let accepted attempts finish first.')) return;
     await api(`/sessions/${id}/archive`, { archived: !archived });
-    hideQR(); $('#session-scope').value = archived ? 'active' : 'archived';
-    sessionOffset = 0;
+    hideQR();
     notice(archived ? 'Session restored. Open a new checkpoint when ready.' : 'Session archived. History and review remain available.');
     await showSession(id);
   }, 'quiet'));
@@ -688,116 +1568,182 @@ async function showSession(id) {
   csvLink.href = `/api/v3/sessions/${encodeURIComponent(id)}/attendance.csv`;
   topActions.append(csvLink);
   controls.append(topActions);
-  if (me.role === 'admin' && !session.offering_id) await academic?.attachControls(controls, id);
+
+  if (me.role === 'admin' && !session.offering_id) {
+    await academic?.attachControls(controls, id);
+  }
   if (archived || session.course_archived || session.cancelled) {
     controls.append(el('p', session.cancelled
       ? 'This class session has been cancelled. Existing evidence remains available for review.'
       : 'Archived session, course or semester: history and authorised review remain available. Restore the archived records to open checkpoints or enrol students.'));
-    await loadRoster(id); reveal('#session-detail'); return;
+    await loadRoster(id);
+    reveal('#session-detail');
+    return;
   }
-  const editDetails = el('details'); editDetails.append(el('summary', 'Edit or cancel session'));
-  const editTitle = el('input'); editTitle.value = session.title; editTitle.maxLength = 120;
-  const editZone = el('input'); editZone.value = session.boundary_zone || ''; editZone.placeholder = 'Inherit course/campus zone';
+
+  const cpGrid = el('div', undefined, 'grid two');
+  for (const stage of ['START', 'END']) {
+    const row = el('div', undefined, 'card');
+    row.append(el('h3', `${stage} checkpoint`));
+    const duration = el('input');
+    duration.type = 'number';
+    duration.min = '1';
+    duration.max = '1440';
+    duration.value = '5';
+    duration.setAttribute('aria-label', `${stage} duration in minutes`);
+    const actionsRow = el('div', undefined, 'form-row');
+    actionsRow.append(field('Duration in minutes', duration), action(`Open ${stage}`, async () => {
+      await api(`/sessions/${id}/windows`, { stage, duration_seconds: Number(duration.value) * 60 });
+      notice(`${stage} checkpoint opened.`);
+      await showSession(id);
+    }));
+    const btnRow = el('div', undefined, 'actions');
+    const win = session.windows.find(w => w.stage === stage);
+    const scheduled = win && !win.cancelled && win.closed_at == null && win.closes_at > (lastServerTime || Date.now() / 1000);
+    if (win?.open) {
+      btnRow.append(action(`Display ${stage} QR`, () => showQR(win.id, stage, id), 'quiet'));
+    }
+    if (win?.open || scheduled) {
+      btnRow.append(action(`Close ${stage}`, async () => {
+        await api(`/windows/${win.id}/close`, {});
+        hideQR();
+        await showSession(id);
+      }, 'quiet'));
+      btnRow.append(action(`Cancel ${stage} attempts`, async () => {
+        if (!await confirmAction('Security cancellation also cancels in-flight attempts. Continue?')) return;
+        await api(`/windows/${win.id}/close`, { cancel: true });
+        hideQR();
+        await showSession(id);
+      }, 'danger'));
+    }
+    row.append(actionsRow, btnRow);
+    cpGrid.append(row);
+  }
+  controls.append(cpGrid);
+
+  const enrol = el('div', undefined, 'form-row');
+  const reference = el('input');
+  reference.placeholder = 'Student reference';
+  enrol.append(field('Assign a provisioned student', reference), action('Enrol student', async () => {
+    await api(`/sessions/${id}/enrol`, { reference: reference.value });
+    notice('Student enrolled.');
+    await showSession(id);
+  }));
+  controls.append(enrol);
+
+  const editDetails = el('details');
+  editDetails.append(el('summary', 'Edit or cancel session'));
+  const editBody = el('div', undefined, 'details-body stack');
+  const editTitle = el('input');
+  editTitle.value = session.title;
+  editTitle.maxLength = 120;
+  const editZone = el('input');
+  editZone.value = session.boundary_zone || '';
+  editZone.placeholder = 'Inherit course/campus zone';
   const editRow = el('div', undefined, 'form-row');
   editRow.append(field('Session title', editTitle), field('Boundary zone override', editZone), action('Save session', async () => {
     await api(`/sessions/${id}/edit`, { title: editTitle.value, boundary_zone: editZone.value || null });
-    notice('Session updated.'); await showSession(id);
+    notice('Session updated.');
+    await showSession(id);
   }, 'quiet'));
-  const cancelReason = el('input'); cancelReason.maxLength = 300; cancelReason.placeholder = 'Reason for cancelling class';
+  const cancelReason = el('input');
+  cancelReason.maxLength = 300;
+  cancelReason.placeholder = 'Reason for cancelling class';
   const cancelRow = el('div', undefined, 'form-row');
   cancelRow.append(field('Cancellation reason', cancelReason), action('Cancel session', async () => {
     if (!cancelReason.value.trim()) { notice('Enter a reason to cancel this session.', true); return; }
     if (!await confirmAction('Cancel this class session? Active windows and open attempts will be cancelled; existing evidence moves to review.')) return;
     await api(`/sessions/${id}/cancel`, { reason: cancelReason.value });
-    hideQR(); notice('Session cancelled.'); await showSession(id);
+    hideQR();
+    notice('Session cancelled.');
+    await showSession(id);
   }, 'danger'));
-  editDetails.append(editRow, cancelRow); controls.append(editDetails);
-  for (const stage of ['START', 'END']) {
-    const row = el('div', undefined, 'card'); row.append(el('h3', `${stage} checkpoint`));
-    const duration = el('input'); duration.type = 'number'; duration.min = '1'; duration.max = '1440'; duration.value = '5';
-    duration.setAttribute('aria-label', `${stage} duration in minutes`);
-    const actions = el('div', undefined, 'actions'); actions.append(field('Duration in minutes (professor selected)', duration));
-    actions.append(action(`Open ${stage}`, async () => {
-      await api(`/sessions/${id}/windows`, { stage, duration_seconds: Number(duration.value) * 60 });
-      notice(`${stage} checkpoint opened.`); await showSession(id);
-    }));
-    const window = session.windows.find(w => w.stage === stage);
-    const scheduled = window && !window.cancelled && window.closed_at == null && window.closes_at > (lastServerTime || Date.now() / 1000);
-    if (window?.open) {
-      actions.append(action(`Display ${stage} QR`, () => showQR(window.id, stage, id), 'quiet'));
-    }
-    if (window?.open || scheduled) {
-      actions.append(action(`Close ${stage}`, async () => { await api(`/windows/${window.id}/close`, {}); hideQR(); await showSession(id); }, 'quiet'));
-      actions.append(action(`Cancel ${stage} attempts`, async () => {
-        if (!await confirmAction('Security cancellation also cancels in-flight attempts. Continue?')) return;
-        await api(`/windows/${window.id}/close`, { cancel: true }); hideQR(); await showSession(id);
-      }, 'danger'));
-    }
-    row.append(actions); controls.append(row);
-  }
-  const enrol = el('div', undefined, 'form-row'); const reference = el('input'); reference.placeholder = 'Student reference';
-  enrol.append(field('Assign a provisioned student', reference), action('Enrol student', async () => {
-    await api(`/sessions/${id}/enrol`, { reference: reference.value }); notice('Student enrolled.'); await showSession(id);
-  })); controls.append(enrol);
+  editBody.append(editRow, cancelRow);
+  editDetails.append(editBody);
+  controls.append(editDetails);
+
   await loadRoster(id);
   reveal('#session-detail');
 }
+
 async function loadRoster(id, offset = 0) {
   const { attendance, page, summary } = await api(`/sessions/${id}/attendance?limit=100&offset=${offset}`);
-  const container = $('#roster'); container.replaceChildren(el('h3', 'Attendance & review'));
+  const container = $('#roster');
+  container.replaceChildren(el('h3', 'Attendance & review'));
   if (summary) {
     container.append(el('p', `Enrolled: ${summary.enrolled} · START verified: ${summary.start_verified} · END verified: ${summary.end_verified}`, 'session-meta'));
   }
-  const table = el('table'); const heading = el('tr');
-  for (const label of ['Student', 'Checkpoints', 'Result']) heading.append(el('th', label)); table.append(heading);
+  const table = el('table');
+  const heading = el('tr');
+  for (const label of ['Student', 'Checkpoints', 'Result']) heading.append(el('th', label));
+  table.append(heading);
   for (const row of attendance) {
     const tr = el('tr');
     const cpLabel = (row.checkpoints.join(' + ') || '—') + (row.in_person_stages?.length ? ` (in-person: ${row.in_person_stages.join('+')})` : '');
     tr.append(el('td', `${row.name} (${row.reference})`), el('td', cpLabel), el('td', attendanceLabel(row)));
     table.append(tr);
   }
-  const wrap = el('div', undefined, 'table-wrap'); wrap.append(table); container.append(wrap);
+  const wrap = el('div', undefined, 'table-wrap');
+  wrap.append(table);
+  container.append(wrap);
   container.append(pageControls(page, next => loadRoster(id, next), 'students'));
   if (!attendance.length) container.append(el('p', 'No students enrolled yet.'));
   for (const student of attendance) {
-    const request = student.review_reason ? { reason: student.review_reason } : null;
-    const details = el('details'); details.append(el('summary', `Review / in-person fallback: ${student.name}${request ? ' · ' + request.reason.replaceAll('_', ' ') : ''}`));
-    const select = el('select'); select.setAttribute('aria-label', `Reviewed result for ${student.reference}`);
+    const req = student.review_reason ? { reason: student.review_reason } : null;
+    const details = el('details');
+    details.append(el('summary', `Review / in-person fallback: ${student.name}${req ? ' · ' + req.reason.replaceAll('_', ' ') : ''}`));
+    const body = el('div', undefined, 'details-body stack');
+    const select = el('select');
+    select.setAttribute('aria-label', `Reviewed result for ${student.reference}`);
     for (const [value, label] of [['PRESENT:ON_TIME', 'Present · on time'], ['PRESENT:LATE', 'Present · late'], ['ABSENT:', 'Absent (human decision)'], ['PENDING_REVIEW:', 'Pending review']]) {
-      const option = el('option', label); option.value = value; select.append(option);
+      const option = el('option', label);
+      option.value = value;
+      select.append(option);
     }
-    const reason = el('input'); reason.maxLength = 300;
-    details.append(field('Reviewed outcome', select), field('Reason (do not enter precise location or biometric data)', reason));
-    details.append(action('Save reviewed result', async () => {
+    const reason = el('input');
+    reason.maxLength = 300;
+    const revRow = el('div', undefined, 'form-row');
+    revRow.append(field('Reviewed outcome', select), field('Reason (no precise location or biometric data)', reason), action('Save reviewed result', async () => {
       const [state, timing] = select.value.split(':');
       await api(`/sessions/${id}/review`, { student_id: student.id, state, timing: timing || null, reason: reason.value });
-      notice('Reviewed result saved with audit evidence.'); await loadRoster(id);
+      notice('Reviewed result saved with audit evidence.');
+      await loadRoster(id);
     }));
     const ipStage = el('select');
     for (const [v, l] of [['START', 'START checkpoint'], ['END', 'END checkpoint'], ['BOTH', 'Both START & END']]) {
-      const opt = el('option', l); opt.value = v; ipStage.append(opt);
+      const opt = el('option', l);
+      opt.value = v;
+      ipStage.append(opt);
     }
     const ipReason = el('select');
     for (const [v, l] of [['ACCESSIBILITY', 'Accessibility accommodation'], ['DEVICE_UNAVAILABLE', 'No phone / dead battery'], ['TECHNICAL_FAILURE', 'Device/browser failure']]) {
-      const opt = el('option', l); opt.value = v; ipReason.append(opt);
+      const opt = el('option', l);
+      opt.value = v;
+      ipReason.append(opt);
     }
     const ipRow = el('div', undefined, 'form-row');
     ipRow.append(field('In-person fallback stage', ipStage), field('Fallback reason', ipReason), action('Verify in person', async () => {
       await api(`/sessions/${id}/in-person`, { student_id: student.id, stage: ipStage.value, reason: ipReason.value });
-      notice('In-person verification recorded with audit evidence.'); await loadRoster(id);
+      notice('In-person verification recorded with audit evidence.');
+      await loadRoster(id);
     }, 'quiet'));
-    details.append(ipRow);
+    body.append(revRow, ipRow);
+    details.append(body);
     container.append(details);
   }
 }
+
+/* QR Display & Fullscreen Projector */
 function hideQR() {
   clearTimeout(qrTimer); clearTimeout(qrExpiryTimer); clearInterval(qrCountdownTimer); clearInterval(qrLiveTimer);
   qrRequest?.abort(); qrRequest = null;
   qrGeneration++;
   if (document.fullscreenElement === $('#qr-display')) document.exitFullscreen?.().catch(() => {});
   $('#qr-display').classList.remove('projector-mode');
-  $('#qr-display').hidden = true; $('#qr-image').removeAttribute('src');
-  $('#qr-countdown').hidden = true; $('#qr-live-count').textContent = '';
+  $('#qr-display').hidden = true;
+  $('#qr-image').removeAttribute('src');
+  $('#qr-countdown').hidden = true;
+  $('#qr-live-count').textContent = '';
 }
 $('#fullscreen-qr')?.addEventListener('click', async () => {
   const display = $('#qr-display');
@@ -811,8 +1757,10 @@ $('#fullscreen-qr')?.addEventListener('click', async () => {
   }
 });
 async function showQR(windowId, stage, sessionId = selected) {
-  hideQR(); const generation = qrGeneration;
-  $('#qr-display').hidden = false; $('#qr-stage').textContent = stage;
+  hideQR();
+  const generation = qrGeneration;
+  $('#qr-display').hidden = false;
+  $('#qr-stage').textContent = stage;
   $('#qr-status').textContent = 'Loading a fresh QR…';
   let windowClosesAt = null, serverOffsetMs = 0;
   function updateCountdown() {
@@ -835,7 +1783,8 @@ async function showQR(windowId, stage, sessionId = selected) {
   qrLiveTimer = setInterval(updateLiveCount, 5000);
   updateLiveCount();
   async function tick() {
-    const request = new AbortController(); qrRequest = request;
+    const request = new AbortController();
+    qrRequest = request;
     const started = performance.now();
     const requestTimeout = setTimeout(() => request.abort(), 5000);
     try {
@@ -847,12 +1796,12 @@ async function showQR(windowId, stage, sessionId = selected) {
         updateCountdown();
       }
       clearTimeout(qrExpiryTimer);
-      // Hide stale pixels conservatively; the server still decides validity.
       const remaining = (qr.expires_at - qr.server_time) * 1000 - (performance.now() - started);
       if (!Number.isFinite(remaining) || remaining <= 0) {
         $('#qr-image').removeAttribute('src');
         $('#qr-status').textContent = 'QR arrived too late to display. Requesting a fresh code…';
-        qrTimer = setTimeout(tick, 1000); return;
+        qrTimer = setTimeout(tick, 1000);
+        return;
       }
       $('#qr-status').textContent = 'Loading a fresh QR…';
       $('#qr-image').src = `data:image/svg+xml;base64,${btoa(qr.svg)}`;
@@ -864,19 +1813,22 @@ async function showQR(windowId, stage, sessionId = selected) {
       await $('#qr-image').decode();
       if (generation !== qrGeneration) return;
       if ((qr.expires_at - qr.server_time) * 1000 <= performance.now() - started) {
-        clearTimeout(qrExpiryTimer); $('#qr-image').removeAttribute('src');
+        clearTimeout(qrExpiryTimer);
+        $('#qr-image').removeAttribute('src');
         $('#qr-status').textContent = 'QR expired while loading. Requesting a fresh code…';
-        qrTimer = setTimeout(tick, 1000); return;
+        qrTimer = setTimeout(tick, 1000);
+        return;
       }
       $('#qr-status').textContent = 'Current QR · scan now';
       const remainingAfterDecode = (qr.expires_at - qr.server_time) * 1000 - (performance.now() - started);
       qrTimer = setTimeout(tick, Math.max(500, Math.min(4000, remainingAfterDecode - 1200)));
     } catch (error) {
-      if (generation !== qrGeneration) return;
-      clearTimeout(qrExpiryTimer); $('#qr-image').removeAttribute('src');
+      if (generation !== qrGeneration || error?.handledAuth) return;
+      clearTimeout(qrExpiryTimer);
+      $('#qr-image').removeAttribute('src');
       if (error.state === 'WINDOW_CLOSED' || error.state === 'SESSION_ARCHIVED') {
         $('#qr-status').textContent = 'Checkpoint closed or cancelled; no new scans are accepted. An accepted attempt has its own 60-second deadline unless explicitly cancelled. Open a new checkpoint window to resume scanning.';
-      } else if ([400, 401, 403, 404, 409].includes(error.status)) {
+      } else if ([400, 403, 404, 409].includes(error.status)) {
         $('#qr-status').textContent = `${error.message} Refresh the page and sign in again if required.`;
       } else {
         $('#qr-status').textContent = 'QR refresh interrupted. The old code has been hidden; retrying in 2 seconds…';
@@ -890,76 +1842,54 @@ async function showQR(windowId, stage, sessionId = selected) {
   await tick();
   if (generation === qrGeneration) reveal('#qr-display');
 }
+
 $('#hide-qr').addEventListener('click', hideQR);
-$('#close-detail').addEventListener('click', () => { academic?.sessionLink(null); hideQR(); selected = null; $('#session-detail').hidden = true; reveal('#sessions'); });
+$('#close-detail').addEventListener('click', () => {
+  const href = $('#close-detail').dataset.backHref || '/sessions';
+  navigate(href).catch(noticeError);
+});
 bind('#session-form', async form => {
   const values = formData(form);
   if (courseContext) values.offering_id = courseContext.id;
   const session = await api('/sessions', values);
-  $('#session-scope').value = 'active'; $('#session-search').value = '';
-  sessionOffset = 0;
-  form.reset(); if (courseContext) $('#class-date').value = values.held_on;
-  notice(courseContext ? 'Session created with the course roster.' : 'Session created. Enrol students below.'); await showSession(session.id);
+  form.reset();
+  if (courseContext) $('#class-date').value = values.held_on;
+  notice(courseContext ? 'Session created with the course roster.' : 'Session created. Enrol students below.');
+  await navigate(`/sessions/${encodeURIComponent(session.id)}`);
 });
-bind('#boundary-form', async form => {
-  const raw = formData(form);
-  const payload = { label: raw.label, zone_key: raw.zone_key || 'campus', shape: raw.shape || 'circle', accuracy_limit_m: Number(raw.accuracy_limit_m) };
-  if (payload.shape === 'polygon') {
-    try { payload.polygon = JSON.parse(raw.polygon); }
-    catch { throw new Error('Polygon must be valid JSON coordinates: [[lat, lon], ...].'); }
-  } else {
-    payload.latitude = Number(raw.latitude); payload.longitude = Number(raw.longitude); payload.radius_m = Number(raw.radius_m);
+
+/* Boot & Background Polling */
+async function boot() {
+  try { me = await api('/me'); }
+  catch (error) {
+    if (error.status !== 401) noticeError(error);
+    return;
   }
-  await api('/boundary', payload); notice('Boundary version saved. Accepted attempts retain their previous boundary.');
-  await loadAdmin(true);
-});
-function showInvitation(result) {
-  $('#invitation-result').hidden = false;
-  const mins = Math.round((result.expires_in || 900) / 60);
-  $('#invitation-result').textContent = `Single-use invitation (${mins} minutes): ${result.invitation}. Deliver directly after identity checking.`;
-  reveal('#invitation-result');
-}
-bind('#user-form', async form => {
-  const data = formData(form);
-  if (data.ttl_seconds) data.ttl_seconds = Number(data.ttl_seconds);
-  showInvitation(await api('/users', data)); form.reset(); await loadAdmin(false); notice('Account provisioned. Deliver the invitation securely.');
-});
-bind('#bulk-user-form', async form => {
-  const data = formData(form);
-  const res = await api('/users/bulk', {
-    csv: data.csv, ttl_seconds: Number(data.ttl_seconds || 86400),
-    skip_existing: form.elements.skip_existing.checked,
+  $('#identity').textContent = `${me.name} · ${me.role}`;
+  $('#intro-hero').hidden = true;
+  $('#auth-panel').hidden = true;
+  $('#workspace').hidden = false;
+  $('#logout').hidden = false;
+  $('#nav-home').hidden = false;
+  academic = createAcademicWorkspace({
+    api, el, field, action, pageControls, notice, noticeError, confirmAction, user: me, navigate, onCourseReady,
   });
-  const lines = res.created.map(item => `${item.reference} (${item.role}): ${item.invitation}`);
-  if (res.skipped.length) lines.push('Skipped existing: ' + res.skipped.join(', '));
-  $('#bulk-invitation-result').hidden = false;
-  $('#bulk-invitation-result').textContent = lines.join('\n') || 'No new accounts created.';
-  form.reset(); await loadAdmin(false);
-  notice(`Provisioned ${res.created.length} account(s). Deliver invitations securely.`);
-});
-bind('#recovery-form', async form => {
-  const data = formData(form);
-  const isAddDevice = data.mode === 'invite-device';
-  if (!await confirmAction(isAddDevice
-    ? 'Issue an additional-device invitation? Existing passkeys remain active.'
-    : 'Revoke existing passkeys and sessions for this account?')) return;
-  data.identity_checked = form.elements.identity_checked.checked;
-  const endpoint = isAddDevice ? `/users/${data.user_id}/invite-device` : `/users/${data.user_id}/recover`;
-  showInvitation(await api(endpoint, data));
-  notice(isAddDevice ? 'Additional-device invitation issued.' : 'Recovery invitation issued after identity recheck.');
-});
+  await renderRoute();
+  updatePolling();
+}
+
 const sessionPoller = createPoller({
-  poll: refresh,
-  canPoll: () => me?.role === 'student' && !processing && !refreshRequests && !document.hidden && navigator.onLine,
+  poll: () => refresh().catch(noticeError),
+  canPoll: () => me?.role === 'student' && Boolean(courseFilter) && !processing && !refreshRequests && !document.hidden && navigator.onLine,
   delay: () => sessions.some(session => session.windows.some(window => window.open)) ? 30000 : 60000,
 });
 function updatePolling() {
   sessionPoller.stop();
-  if (!document.hidden && navigator.onLine) sessionPoller.start(true);
+  if (me && !document.hidden && navigator.onLine) sessionPoller.start(true);
 }
 document.addEventListener('visibilitychange', updatePolling);
 window.addEventListener('online', updatePolling);
 window.addEventListener('offline', updatePolling);
 window.addEventListener('pagehide', () => sessionPoller.stop());
+
 await boot();
-updatePolling();
