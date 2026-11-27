@@ -70,6 +70,7 @@ def create_app(test_config=None):
         HEALTHCHECK_HOSTS=os.environ.get('HEALTHCHECK_HOSTS', ''),
         AUTO_PRUNE_INTERVAL=int(os.environ.get('ATTENDANCE_AUTO_PRUNE_INTERVAL', '300')),
         TELEMETRY_LOG=os.environ.get('ATTENDANCE_TELEMETRY_LOG', '1' if default_env == 'production' else '0') == '1',
+        ENABLE_TRIAL_SIGNUP=os.environ.get('ATTENDANCE_ENABLE_TRIAL_SIGNUP', '0') == '1',
         RETENTION_ATTEMPTS_DAYS=os.environ.get('ATTENDANCE_RETENTION_ATTEMPTS_DAYS'),
         RETENTION_ATTENDANCE_DAYS=os.environ.get('ATTENDANCE_RETENTION_ATTENDANCE_DAYS'),
         RETENTION_AUDIT_DAYS=os.environ.get('ATTENDANCE_RETENTION_AUDIT_DAYS'),
@@ -208,7 +209,11 @@ def create_app(test_config=None):
     @app.get('/admin/accounts')
     @app.get('/admin/audit')
     def index(**_kwargs):
-        return render_template('v3.html', is_production=app.config['ENVIRONMENT'] == 'production')
+        return render_template(
+            'v3.html',
+            is_production=app.config['ENVIRONMENT'] == 'production',
+            trial_signup=bool(app.config.get('ENABLE_TRIAL_SIGNUP')),
+        )
 
     @app.get('/health')
     def health():

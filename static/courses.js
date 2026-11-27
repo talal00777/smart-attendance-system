@@ -267,13 +267,30 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
     if (o.can_manage && !o.archived) {
       const enrolRow = el('div', undefined, 'form-row');
       const reference = el('input');
-      reference.placeholder = 'Student reference';
+      reference.placeholder = 'Student reference / Neptun code';
       enrolRow.append(field('Enrol a student in this course', reference), action('Enrol in course', async () => {
         await api(`/offerings/${o.id}/enrol`, { reference: reference.value });
         reference.value = '';
         notice('Student enrolled. New class sessions will include this student.');
         await loadRoster();
       }));
+      if (user.role === 'admin') {
+        enrolRow.append(action('Enrol all registered students', async () => {
+          const refs = [];
+          let offset = 0;
+          while (refs.length < 500) {
+            const pageRes = await api(`/users?role=student&active=active&limit=100&offset=${offset}`);
+            for (const u of pageRes.users) refs.push(u.reference);
+            if (!pageRes.page?.has_more || !pageRes.users.length) break;
+            offset = pageRes.page.next_offset;
+          }
+          if (!refs.length) { notice('No registered student accounts found yet.', true); return; }
+          if (!await confirmAction(`Enrol all ${refs.length} active registered student(s) into ${o.code} (Section ${o.section})?`)) return;
+          const res = await api(`/offerings/${o.id}/enrol/bulk`, { references: refs });
+          notice(`Enrolled ${res.enrolled.length} student(s) into ${o.code}. Create a class session under Classes to include them.`);
+          await loadRoster();
+        }, 'quiet'));
+      }
       card.append(enrolRow);
 
       const bulkDetails = el('details');

@@ -1,7 +1,11 @@
+import io
 import json
+import re
 import sqlite3
 
 from flask import Blueprint, current_app, g, jsonify, request
+import qrcode
+import qrcode.image.svg
 from webauthn import (generate_registration_options, verify_registration_response,
                       generate_authentication_options, verify_authentication_response, options_to_json)
 from webauthn.helpers import bytes_to_base64url, base64url_to_bytes
@@ -138,6 +142,60 @@ def register_options():
                    (challenge_id, 'registration', row['user_id'], invitation_hash, options.challenge,
                     min(stamp + 60, row['expires_at']), stamp))
     return jsonify({'challenge_id': challenge_id, 'purpose': row['purpose'], 'options': json.loads(options_to_json(options))})
+
+
+@auth.post('/auth/trial-register/options')
+def trial_register_options():
+    """Opt-in classroom trial self-registration: Name + Neptun code -> real WebAuthn passkey (student role only)."""
+    if not current_app.config.get('ENABLE_TRIAL_SIGNUP'):
+        raise ApiError('Classroom trial self-registration is disabled.', 403, 'TRIAL_DISABLED')
+    limited('registration', client_ip(), current_app.config['AUTH_RATE_LIMIT'])
+    data = body()
+    name = text(data, 'name', 120)
+    reference = text(data, 'reference', 30).upper()
+    if not re.fullmatch(r'[A-Z0-9][A-Z0-9_-]{2,29}', reference):
+        raise ApiError('Neptun code must be 3 to 30 letters or digits (A-Z, 0-9).')
+    limited('trial-ref', reference, current_app.config['ACCOUNT_AUTH_RATE_LIMIT'])
+    with transaction() as db:
+        lock_resource(db, 'trial_ref', reference)
+        stamp = now()
+        existing = db.execute('SELECT id,role,active FROM users WHERE UPPER(reference)=?', (reference,)).fetchone()
+        if existing is not None:
+            if existing['role'] != 'student' or not existing['active']:
+                raise ApiError('This code cannot be registered here. Contact your instructor.', 409, 'CONFLICT')
+            lock_resource(db, 'user', existing['id'])
+            has_cred = db.execute('SELECT 1 FROM credentials WHERE user_id=? AND revoked=0 LIMIT 1', (existing['id'],)).fetchone()
+            if has_cred is not None:
+                raise ApiError('This Neptun code is already registered. Use Sign in with a passkey instead.', 409, 'ALREADY_REGISTERED')
+            user_id = existing['id']
+            db.execute('UPDATE users SET name=? WHERE id=?', (name, user_id))
+            token = invite_user(db, user_id, actor_id=None, ttl=120, purpose='initial', stamp=stamp)
+        else:
+            user_id, token = create_user(db, reference, name, 'student', actor_id=None, ttl=120, stamp=stamp)
+        invitation_hash = digest(token)
+        options = generate_registration_options(
+            rp_id=current_app.config['RP_ID'], rp_name='Smart Attendance', user_id=user_id.encode(),
+            user_name=reference, user_display_name=name,
+            authenticator_selection=AuthenticatorSelectionCriteria(
+                resident_key=ResidentKeyRequirement.REQUIRED, require_resident_key=True,
+                user_verification=UserVerificationRequirement.REQUIRED),
+        )
+        challenge_id = uid()
+        db.execute('INSERT INTO auth_challenges(id,kind,user_id,invitation_hash,challenge,expires_at,used,issued_at) VALUES(?,?,?,?,?,?,0,?)',
+                   (challenge_id, 'registration', user_id, invitation_hash, options.challenge, stamp + 60, stamp))
+    return jsonify({'challenge_id': challenge_id, 'reference': reference, 'options': json.loads(options_to_json(options))})
+
+
+@auth.get('/trial/landing-qr')
+@require_user('admin', 'professor')
+def trial_landing_qr():
+    if not current_app.config.get('ENABLE_TRIAL_SIGNUP'):
+        raise ApiError('Classroom trial self-registration is disabled.', 403, 'TRIAL_DISABLED')
+    url = current_app.config['ORIGIN'] + '/'
+    image = qrcode.make(url, image_factory=qrcode.image.svg.SvgPathImage, border=4)
+    stream = io.BytesIO()
+    image.save(stream)
+    return jsonify({'url': url, 'svg': stream.getvalue().decode()})
 
 
 @auth.post('/auth/register/complete')

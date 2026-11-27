@@ -253,6 +253,59 @@ bind('#register-form', async form => {
   notice('Passkey registered. Your device verification stays on your device.');
   await boot();
 });
+let pendingTrialReg = null;
+function clearPendingTrialReg() {
+  pendingTrialReg = null;
+  if ($('#trial-passkey-retry')) $('#trial-passkey-retry').hidden = true;
+}
+bind('#trial-register-form', async form => {
+  clearPendingTrialReg();
+  const values = formData(form);
+  const { challenge_id, options } = await api('/auth/trial-register/options', {
+    name: values.name,
+    reference: values.reference,
+  });
+  const expiresAtMs = performance.now() + 55000;
+  notice('Complete the device passkey setup now (under 60 seconds); keep this tab open.', false, true);
+  try {
+    const credential = await deviceVerify(options, true);
+    await api('/auth/register/complete', { challenge_id, credential, label: values.label || '' });
+    form.reset();
+    notice('Registered and signed in securely.');
+    await boot();
+  } catch (error) {
+    if (error?.passkeyErrorName === 'NotAllowedError' && performance.now() < expiresAtMs && $('#trial-passkey-retry')) {
+      pendingTrialReg = { challenge_id, options, label: values.label || '', expiresAtMs, form };
+      $('#trial-passkey-retry').hidden = false;
+      notice('Your browser needs a direct tap to open passkey setup. Tap "Tap to continue passkey setup" now (under 60 seconds).', true, true);
+      return;
+    }
+    throw error;
+  }
+});
+$('#continue-trial-passkey')?.addEventListener('click', async () => {
+  if (!pendingTrialReg) return;
+  const reg = pendingTrialReg;
+  if (performance.now() >= reg.expiresAtMs) {
+    clearPendingTrialReg();
+    notice('The 60-second registration challenge expired. Tap "Register with passkey" again.', true);
+    return;
+  }
+  const btn = $('#continue-trial-passkey');
+  btn.disabled = true;
+  try {
+    // Synchronous WebAuthn call inside click handler preserves Safari/WebKit transient user activation.
+    const credential = await deviceVerify(reg.options, true);
+    clearPendingTrialReg();
+    await api('/auth/register/complete', { challenge_id: reg.challenge_id, credential, label: reg.label });
+    reg.form.reset();
+    notice('Registered and signed in securely.');
+    await boot();
+  } catch (error) {
+    if (error?.passkeyErrorName !== 'NotAllowedError' || performance.now() >= reg.expiresAtMs) clearPendingTrialReg();
+    noticeError(error);
+  } finally { btn.disabled = false; }
+});
 $('#logout').addEventListener('click', async () => {
   try {
     await api('/auth/logout', {});
@@ -1161,13 +1214,29 @@ async function loadAccountsPage(tab = 'provision') {
   $('#accounts-tab-provision').hidden = activeTab !== 'provision';
   $('#accounts-tab-directory').hidden = activeTab !== 'directory';
   $('#accounts-tab-recovery').hidden = activeTab !== 'recovery';
-  if (activeTab === 'directory') {
+  if (activeTab === 'provision' && $('#trial-qr-card')) {
+    const qr = await api('/trial/landing-qr');
+    $('#trial-qr-image').src = `data:image/svg+xml;base64,${btoa(qr.svg)}`;
+    $('#trial-qr-url').textContent = qr.url;
+  } else if (activeTab === 'directory') {
     setupStudentManagement();
     await renderStudents();
   } else if (activeTab === 'recovery') {
     await loadAccountChoice('#recovery-user', 'all');
   }
 }
+
+$('#fullscreen-trial-qr')?.addEventListener('click', async () => {
+  const card = $('#trial-qr-card');
+  if (document.fullscreenElement === card) {
+    await document.exitFullscreen?.();
+  } else if (card.requestFullscreen) {
+    try { await card.requestFullscreen(); }
+    catch { card.classList.toggle('projector-mode'); }
+  } else {
+    card.classList.toggle('projector-mode');
+  }
+});
 
 function showInvitation(result, targetSelector = '#invitation-result') {
   const box = $(targetSelector);

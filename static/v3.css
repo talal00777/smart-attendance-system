@@ -698,12 +698,28 @@ details .details-body {
   margin: 20px 0;
 }
 
-#qr-image {
+#qr-image,
+#trial-qr-image {
   width: 100%;
   background: #fff;
   image-rendering: pixelated;
   border: 1px solid #d9e3d5;
   border-radius: 12px;
+}
+
+#trial-qr-card:fullscreen,
+#trial-qr-card.projector-mode {
+  background: #fff;
+  padding: 4vw;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+
+#trial-qr-card:fullscreen #trial-qr-image,
+#trial-qr-card.projector-mode #trial-qr-image {
+  max-height: 75vh;
+  object-fit: contain;
 }
 
 #qr-display:fullscreen,
