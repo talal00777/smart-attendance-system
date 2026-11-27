@@ -655,6 +655,12 @@ details {
   padding-top: 14px;
 }
 
+details.card {
+  border: 1px solid #dfe5dc;
+  margin-top: 0;
+  padding: 20px 24px;
+}
+
 form details {
   margin: 12px 0 16px;
 }

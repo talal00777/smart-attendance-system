@@ -350,7 +350,7 @@ function hideAllViews() {
   stopCamera();
   hideQR();
   for (const id of [
-    '#page-dashboard', '#page-verify', '#academic-panel', '#sessions-view',
+    '#page-dashboard', '#academic-panel', '#sessions-view', '#student-session-view',
     '#session-detail', '#page-admin-boundaries', '#page-admin-accounts',
     '#page-admin-audit', '#page-exports', '#page-account',
   ]) {
@@ -374,39 +374,54 @@ function makeDashTile(eyebrow, title, description, buttons) {
   return card;
 }
 
-function renderDashboard() {
+async function renderDashboard(ticket) {
   const container = $('#page-dashboard');
   container.replaceChildren();
   const grid = el('div', undefined, 'dash-grid');
   if (me.role === 'student') {
     setHeader('STUDENT DASHBOARD', `Welcome, ${me.name}`);
     grid.append(
-      makeDashTile('01 / CHECK-IN', 'Verify attendance', 'Scan a live classroom QR code using your camera, an image, or a payload.', [
-        { label: 'Open QR scanner', href: '/verify' },
+      makeDashTile('01 / COURSES & ATTENDANCE', 'My courses', 'Open an enrolled course and select its class session to scan classroom QR codes, view attendance, and request review.', [
+        { label: 'Open my courses', href: '/courses' },
       ]),
-      makeDashTile('02 / COURSES', 'My courses', 'Browse your enrolled semester courses, attendance summaries, and class history.', [
-        { label: 'View my courses', href: '/courses' },
-      ]),
-      makeDashTile('03 / STANDALONE', 'Existing sessions', 'Inspect standalone class records and submit attendance review requests.', [
-        { label: 'View sessions', href: '/sessions', quiet: true },
-      ]),
-      makeDashTile('04 / PRIVACY & KEYS', 'My passkeys & data', 'Inspect your registered passkeys and download categorized CSV or JSON exports.', [
+      makeDashTile('02 / PRIVACY & KEYS', 'My passkeys & data', 'Inspect your registered passkeys and download categorized CSV or JSON attendance exports.', [
         { label: 'Passkeys & data export', href: '/account', quiet: true },
       ]),
     );
+    container.append(grid);
+    container.hidden = false;
+    // Surface any live open course session directly so students can jump straight to that specific session.
+    try {
+      const data = await api('/sessions?scope=active&limit=25&offset=0');
+      if (ticket !== routeGeneration) return;
+      const live = (data.sessions || []).filter(s => !s.cancelled && s.windows.some(w => w.open));
+      if (live.length) {
+        const liveCard = el('article', undefined, 'card');
+        liveCard.append(el('span', 'LIVE RIGHT NOW', 'step'), el('h3', 'Open attendance checkpoints'));
+        for (const s of live) {
+          const openStages = s.windows.filter(w => w.open).map(w => w.stage).join(' / ');
+          const row = el('div', undefined, 'roster-entry');
+          const prefix = s.course ? `${s.course.code} (${s.course.section}) · ` : '';
+          row.append(el('span', `${prefix}${s.held_on ? s.held_on + ' · ' : ''}${s.title} — ${openStages} open`));
+          const link = el('a', 'Open session & verify', 'button-link');
+          link.href = `/sessions/${encodeURIComponent(s.id)}`;
+          row.append(link);
+          liveCard.append(row);
+        }
+        container.prepend(liveCard);
+      }
+    } catch { /* Non-fatal dashboard live check */ }
+    return;
   } else if (me.role === 'professor') {
     setHeader('PROFESSOR DASHBOARD', `Welcome, ${me.name}`);
     grid.append(
-      makeDashTile('01 / COURSES', 'My teaching', 'Open assigned courses, manage rosters, create class sessions, and view registers.', [
+      makeDashTile('01 / COURSES & CHECKPOINTS', 'My teaching', 'Select a course to create class sessions, open START/END checkpoints, display projector QR codes, and manage rosters.', [
         { label: 'Open my teaching', href: '/courses' },
       ]),
-      makeDashTile('02 / STANDALONE', 'Existing sessions', 'Create standalone classes, open START/END checkpoints, and display projector QRs.', [
-        { label: 'Manage sessions', href: '/sessions', quiet: true },
-      ]),
-      makeDashTile('03 / REPORTS', 'Reports & CSV exports', 'Download formula-safe attendance sheets by course register or class session.', [
+      makeDashTile('02 / REPORTS', 'Reports & CSV exports', 'Download formula-safe attendance sheets by course register or class session.', [
         { label: 'Open exports', href: '/exports', quiet: true },
       ]),
-      makeDashTile('04 / ACCOUNT', 'My passkeys & data', 'Inspect your enrolled passkeys and personal data export.', [
+      makeDashTile('03 / ACCOUNT', 'My passkeys & data', 'Inspect your enrolled passkeys and personal data export.', [
         { label: 'Passkeys & data', href: '/account', quiet: true },
       ]),
     );
@@ -428,8 +443,8 @@ function renderDashboard() {
       makeDashTile('05 / OVERSIGHT', 'Audit log & integrations', 'Inspect categorized audit trails by event type and view OIDC/LTI 1.3 status.', [
         { label: 'Open audit log', href: '/admin/audit', quiet: true },
       ]),
-      makeDashTile('06 / TOOLS', 'Sessions, exports & account', 'Manage standalone classes, download CSV reports, or inspect your own passkeys.', [
-        { label: 'Existing sessions', href: '/sessions', quiet: true },
+      makeDashTile('06 / TOOLS', 'Historical sessions, exports & account', 'Map legacy unlinked sessions to courses, download CSV reports, or inspect your passkeys.', [
+        { label: 'Historical sessions', href: '/sessions', quiet: true },
         { label: 'Exports', href: '/exports', quiet: true },
         { label: 'My account', href: '/account', quiet: true },
       ]),
@@ -468,13 +483,12 @@ async function renderRoute() {
   courseFilter = null;
 
   if (parsed.page === 'dashboard') {
-    renderDashboard();
+    await renderDashboard(ticket);
     return;
   }
   if (parsed.page === 'verify') {
-    setHeader('STUDENT CHECK-IN', 'Verify attendance', [{ label: 'Dashboard', href: '/' }, { label: 'Verify attendance' }]);
-    $('#page-verify').hidden = false;
-    return;
+    notice('Select a course and its class session to verify attendance.');
+    return navigate('/courses', { replace: true });
   }
   if (parsed.page === 'courses') {
     const label = me.role === 'professor' ? 'My teaching' : me.role === 'admin' ? 'Courses & offerings' : 'My courses';
@@ -491,7 +505,7 @@ async function renderRoute() {
     return;
   }
   if (parsed.page === 'sessions') {
-    setHeader('STANDALONE SESSIONS', 'Existing sessions', [{ label: 'Dashboard', href: '/' }, { label: 'Existing sessions' }]);
+    setHeader('HISTORICAL SESSIONS', 'Historical unassigned sessions', [{ label: 'Dashboard', href: '/' }, { label: 'Historical sessions' }]);
     courseFilter = 'none';
     sessionOffset = 0;
     $('#session-search').value = '';
@@ -503,8 +517,12 @@ async function renderRoute() {
     return;
   }
   if (parsed.page === 'session') {
-    setHeader('CLASS SESSION', 'Session management', [{ label: 'Dashboard', href: '/' }, { label: 'Sessions', href: '/sessions' }, { label: 'Session' }]);
-    await showSession(parsed.sessionId);
+    setHeader('CLASS SESSION', 'Loading session…', [{ label: 'Dashboard', href: '/' }, { label: 'Session' }]);
+    if (me.role === 'student') {
+      await showStudentSession(parsed.sessionId);
+    } else {
+      await showSession(parsed.sessionId);
+    }
     return;
   }
   if (parsed.page === 'admin-academics') {
@@ -569,7 +587,23 @@ async function onCourseReady(offering, tab) {
 
 async function configureSessionForm(offering) {
   const canCreate = me.role !== 'student' && (!offering || (offering.can_manage && !offering.archived));
-  $('#professor-tools').hidden = !canCreate;
+  const form = $('#session-form');
+  const directCard = $('#professor-tools');
+  const legacyWrap = $('#standalone-create-wrap');
+  const legacySlot = $('#standalone-create-slot');
+  if (offering) {
+    // Course-scoped class creation is prominent directly inside the course page.
+    directCard.append(form);
+    directCard.hidden = !canCreate;
+    legacyWrap.hidden = true;
+    legacyWrap.open = false;
+  } else {
+    // Legacy unlinked session creation is tucked inside a collapsed drawer on /sessions.
+    directCard.hidden = true;
+    legacyWrap.hidden = !canCreate;
+    legacyWrap.open = false;
+    if (canCreate) legacySlot.append(form);
+  }
   $('#professor-field').hidden = me.role !== 'admin' || Boolean(offering);
   if (me.role === 'admin' && !offering) {
     await loadAccountChoice('#professor-select', 'professor');
@@ -655,6 +689,9 @@ async function submitCompletion(submission) {
   notice(message || attendanceLabel(result.attendance), Boolean(message), Boolean(message));
   $('#attempt-status').textContent = message ? `${message} ${attendanceLabel(result.attendance)}` : attendanceLabel(result.attendance);
   reveal('#attempt-status');
+  if (me?.role === 'student' && currentRoute.page === 'session' && selected) {
+    await showStudentSession(selected, { preserveStatus: true });
+  }
 }
 async function finishWithCredential(attempt, credential) {
   let reportedAccuracy, reachingComplete = false;
@@ -713,7 +750,9 @@ async function verifyCheckpoint(payload) {
   try {
     if (!payload.startsWith('SAT3:')) throw new Error('This is not an attendance QR.');
     $('#attempt-status').textContent = 'Submitting scan…';
-    attempt = await api('/attempts', { qr: payload });
+    const redeemBody = { qr: payload };
+    if (selected) redeemBody.expected_session_id = selected;
+    attempt = await api('/attempts', redeemBody);
     const remainingMs = Number.isFinite(attempt.deadline) && Number.isFinite(attempt.server_time)
       ? Math.max(0, (attempt.deadline - attempt.server_time) * 1000) : 60000;
     attempt._localDeadlineMs = performance.now() + remainingMs;
@@ -1489,21 +1528,10 @@ function renderSessions() {
           ? `Review requested (${rr.reason.replaceAll('_', ' ')}) · awaiting staff review`
           : `Review request resolved (${rr.reason.replaceAll('_', ' ')})`, 'session-meta'));
       }
-      const reason = el('select');
-      reason.setAttribute('aria-label', `Review reason for ${session.title}`);
-      for (const [value, label] of [['TECHNICAL_ISSUE', 'Technical problem'], ['DISPUTED_RESULT', 'Dispute attendance'], ['OTHER', 'Other review']]) {
-        const option = el('option', label);
-        option.value = value;
-        reason.append(option);
-      }
-      const requestBtn = action('Request review', async () => {
-        await api(`/sessions/${session.id}/review-request`, { reason: reason.value });
-        notice('Review requested.');
-        await refresh();
-      }, 'quiet');
-      const box = el('div', undefined, 'review-row');
-      box.append(reason, requestBtn);
-      card.append(box);
+      const hasOpen = !session.cancelled && session.archived_at == null && session.windows.some(w => w.open);
+      const footer = el('div', undefined, 'card-footer actions');
+      footer.append(action(hasOpen ? 'Open session & verify' : 'Open session', () => navigate(`/sessions/${encodeURIComponent(session.id)}`), hasOpen ? '' : 'quiet'));
+      card.append(footer);
     } else {
       const footer = el('div', undefined, 'card-footer actions');
       footer.append(action('Manage session', () => navigate(`/sessions/${encodeURIComponent(session.id)}`)));
@@ -1516,6 +1544,89 @@ function renderSessions() {
     empty.append(el('p', 'No sessions match this view.'));
     container.append(empty);
   }
+}
+
+async function showStudentSession(id, { preserveStatus = false } = {}) {
+  selected = id;
+  const res = await api(`/sessions/${encodeURIComponent(id)}`);
+  if (Number.isFinite(res.server_time)) lastServerTime = res.server_time;
+  const session = res.sessions?.[0];
+  if (!session) {
+    notice('Session not found.', true);
+    return navigate('/courses', { replace: true });
+  }
+  const parentHref = session.offering_id ? `/courses/${encodeURIComponent(session.offering_id)}` : '/sessions';
+  const parentLabel = session.course ? `${session.course.code} (${session.course.section})` : 'Historical sessions';
+  const crumbs = [{ label: 'Dashboard', href: '/' }];
+  if (session.course) crumbs.push({ label: 'My courses', href: '/courses' });
+  crumbs.push({ label: parentLabel, href: parentHref }, { label: session.title });
+  setHeader(session.course ? `${session.course.code} · ${session.course.semester_label}` : 'CLASS SESSION',
+    `${session.held_on ? session.held_on + ' | ' : ''}${session.title}`, crumbs);
+
+  const summary = $('#student-session-summary');
+  summary.replaceChildren();
+  const topRow = el('div', undefined, 'actions');
+  topRow.append(
+    el('span', attendanceLabel(session.attendance), 'badge'),
+    ...(session.cancelled ? [el('span', 'Cancelled', 'badge pending')] : []),
+    ...(session.archived_at != null ? [el('span', 'Archived · history retained', 'badge neutral')] : []),
+  );
+  const kv = el('div', undefined, 'kv-grid');
+  const startWin = session.windows.find(w => w.stage === 'START');
+  const endWin = session.windows.find(w => w.stage === 'END');
+  const kvItems = [
+    ...(session.course ? [['Course', `${session.course.code} · ${session.course.course_title} (Sec ${session.course.section})`]] : []),
+    ['Class', `${session.held_on ? session.held_on + ' · ' : ''}${session.title}`],
+    ['START checkpoint', startWin?.open ? 'Open until ' + new Date(startWin.closes_at * 1000).toLocaleTimeString() : 'Closed or not yet open'],
+    ['END checkpoint', endWin?.open ? 'Open until ' + new Date(endWin.closes_at * 1000).toLocaleTimeString() : 'Closed or not yet open'],
+  ];
+  for (const [k, v] of kvItems) {
+    const cell = el('div', undefined, 'kv-item');
+    cell.append(el('span', k, 'kv-label'), el('span', v, 'kv-value'));
+    kv.append(cell);
+  }
+  const backActions = el('div', undefined, 'actions');
+  backActions.append(action(session.offering_id ? 'Back to course' : 'Back to historical sessions', () => navigate(parentHref), 'quiet'));
+  summary.append(el('h3', 'Session attendance status'), topRow, kv, backActions);
+
+  const canVerify = !session.cancelled && session.archived_at == null && !session.course_archived;
+  $('#student-tools').hidden = !canVerify;
+  if (!preserveStatus) {
+    $('#attempt-status').textContent = '';
+    clearPendingAttempt();
+    $('#retry-submit').hidden = true;
+    $('#retry-result').hidden = true;
+  }
+  $('#student-verify-context').textContent = session.course
+    ? `Scan the rotating QR displayed for ${session.course.code} — ${session.title}. Only tokens for this class session are accepted here.`
+    : `Scan the rotating QR displayed for ${session.title}. Only tokens for this class session are accepted here.`;
+
+  const reviewCard = $('#student-session-review');
+  reviewCard.replaceChildren(el('h3', 'Attendance review'));
+  if (session.review_request) {
+    const rr = session.review_request;
+    reviewCard.append(el('p', rr.open
+      ? `Review requested (${rr.reason.replaceAll('_', ' ')}) · awaiting staff review.`
+      : `Review request resolved (${rr.reason.replaceAll('_', ' ')}).`, 'badge pending'));
+  } else {
+    reviewCard.append(el('p', 'If a technical issue or boundary uncertainty prevented verification, submit a review request for your instructor.'));
+  }
+  const reason = el('select');
+  reason.setAttribute('aria-label', `Review reason for ${session.title}`);
+  for (const [value, label] of [['TECHNICAL_ISSUE', 'Technical problem'], ['DISPUTED_RESULT', 'Dispute attendance'], ['OTHER', 'Other review']]) {
+    const option = el('option', label);
+    option.value = value;
+    reason.append(option);
+  }
+  const revRow = el('div', undefined, 'form-row');
+  revRow.append(field('Review reason', reason), action('Request review', async () => {
+    await api(`/sessions/${session.id}/review-request`, { reason: reason.value });
+    notice('Review requested.');
+    await showStudentSession(id, { preserveStatus: true });
+  }, 'quiet'));
+  reviewCard.append(revRow);
+
+  $('#student-session-view').hidden = false;
 }
 
 $('#session-search').addEventListener('input', debounce(() => { sessionOffset = 0; return refresh(); }));
@@ -1879,8 +1990,13 @@ async function boot() {
 }
 
 const sessionPoller = createPoller({
-  poll: () => refresh().catch(noticeError),
-  canPoll: () => me?.role === 'student' && Boolean(courseFilter) && !processing && !refreshRequests && !document.hidden && navigator.onLine,
+  poll: () => {
+    if (currentRoute.page === 'session' && selected) {
+      return showStudentSession(selected, { preserveStatus: true }).catch(noticeError);
+    }
+    return refresh().catch(noticeError);
+  },
+  canPoll: () => me?.role === 'student' && (Boolean(courseFilter) || (currentRoute.page === 'session' && Boolean(selected))) && !processing && !refreshRequests && !document.hidden && navigator.onLine,
   delay: () => sessions.some(session => session.windows.some(window => window.open)) ? 30000 : 60000,
 });
 function updatePolling() {

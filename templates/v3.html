@@ -68,11 +68,38 @@
     <!-- Home Dashboard (/) -->
     <section id="page-dashboard" hidden></section>
 
-    <!-- Student Checkpoint Verification (/verify) -->
-    <section id="page-verify" hidden>
+    <!-- Courses & Academic Panel (/courses, /courses/<id>, /admin/academics) -->
+    <section id="academic-panel" hidden></section>
+
+    <!-- Session creation & list (Classes tab of /courses/<id>, and legacy /sessions) -->
+    <section id="sessions-view" hidden>
+      <section id="professor-tools" class="card" hidden>
+        <h2>Create a class session</h2>
+        <form id="session-form" class="form-row">
+          <label>Class title<input name="title" required maxlength="120"></label>
+          <label id="professor-field" hidden>Professor<select name="professor_id" id="professor-select"></select></label>
+          <button>Create session</button>
+        </form>
+      </section>
+      <details id="standalone-create-wrap" class="card" hidden>
+        <summary>Create an unlinked session (legacy compatibility)</summary>
+        <div id="standalone-create-slot" class="details-body"></div>
+      </details>
+      <div id="session-filter-bar" class="card">
+        <div class="form-row">
+          <label>Session view<select id="session-scope"><option value="active">Active sessions</option><option value="archived">Archived sessions</option><option value="all">All sessions</option></select></label>
+          <label>Find a session<input id="session-search" type="search" placeholder="Search by class title"></label>
+        </div>
+      </div>
+      <div id="sessions" class="grid two"></div>
+    </section>
+
+    <!-- Student Session View & Checkpoint Verification (/sessions/<id> for students) -->
+    <section id="student-session-view" hidden>
+      <article id="student-session-summary" class="card"></article>
       <div id="student-tools" class="card">
-        <h2>Verify a checkpoint</h2>
-        <p>Scan the current classroom QR. Once accepted, complete device and location verification in under one minute.</p>
+        <h2>Verify attendance for this session</h2>
+        <p id="student-verify-context">Scan the current classroom QR displayed by your professor. Once accepted, complete device and location verification in under one minute.</p>
         <div class="actions">
           <button id="camera" type="button">Open camera</button>
           <button id="stop-camera" class="quiet" type="button" hidden>Stop camera</button>
@@ -92,34 +119,13 @@
             <label>Current QR payload<input id="qr-payload" name="qr" autocomplete="off" required placeholder="SAT3:…"></label>
             <button>Verify checkpoint</button>
           </form>
-          <p class="hint">The same server expiry, passkey and location checks apply.</p>
+          <p class="hint">The same server expiry, session match, passkey and location checks apply.</p>
         </details>
       </div>
+      <article id="student-session-review" class="card"></article>
     </section>
 
-    <!-- Courses & Academic Panel (/courses, /courses/<id>, /admin/academics) -->
-    <section id="academic-panel" hidden></section>
-
-    <!-- Session creation & list (/sessions and Classes tab of /courses/<id>) -->
-    <section id="sessions-view" hidden>
-      <section id="professor-tools" class="card" hidden>
-        <h2>Create a class session</h2>
-        <form id="session-form" class="form-row">
-          <label>Class title<input name="title" required maxlength="120"></label>
-          <label id="professor-field" hidden>Professor<select name="professor_id" id="professor-select"></select></label>
-          <button>Create session</button>
-        </form>
-      </section>
-      <div id="session-filter-bar" class="card">
-        <div class="form-row">
-          <label>Session view<select id="session-scope"><option value="active">Active sessions</option><option value="archived">Archived sessions</option><option value="all">All sessions</option></select></label>
-          <label>Find a session<input id="session-search" type="search" placeholder="Search by class title"></label>
-        </div>
-      </div>
-      <div id="sessions" class="grid two"></div>
-    </section>
-
-    <!-- Dedicated Session Management Page (/sessions/<id>) -->
+    <!-- Dedicated Staff Session Management Page (/sessions/<id> for professor/admin) -->
     <section id="session-detail" class="card" hidden>
       <div class="section-title">
         <h2 id="detail-title">Session</h2>

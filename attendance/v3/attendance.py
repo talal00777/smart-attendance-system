@@ -224,6 +224,10 @@ def redeem():
     limited('redeem', g.user['id'], current_app.config['REDEEM_RATE_LIMIT'])
     data = body()
     token = text(data, 'qr', 200)
+    expected_session = data.get('expected_session_id')
+    if expected_session is not None and (not isinstance(expected_session, str) or not expected_session.strip() or len(expected_session) > 120):
+        raise ApiError('Invalid expected_session_id.')
+    expected_session = expected_session.strip() if isinstance(expected_session, str) else None
     if token.startswith('SAT3:'):
         token = token[5:]
     with transaction() as db:
@@ -231,6 +235,8 @@ def redeem():
         if token_row is None:
             raise ApiError('QR is invalid. Scan the current display.', 400, 'INVALID_QR')
         window = db.execute('SELECT * FROM windows WHERE id=?', (token_row['window_id'],)).fetchone()
+        if expected_session is not None and window['session_id'] != expected_session:
+            raise ApiError('This QR belongs to a different class session. Open that course session to verify attendance there.', 409, 'WRONG_SESSION')
         session = session_access(window['session_id'])
         session_course_open(session)
         window = db.execute('SELECT * FROM windows WHERE id=?', (token_row['window_id'],)).fetchone()

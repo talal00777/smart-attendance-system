@@ -165,10 +165,15 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
     }
     if (!result.offerings.length) {
       const empty = el('article', undefined, 'card');
-      empty.append(el('p', 'No courses match this view. Standalone classes remain available under Existing sessions.'));
+      empty.append(el('p', 'No courses match this view.'));
       root.append(empty);
     }
-    root.append(pageControls(result.page, offset => navigate(courseQueryUrl({ ...state, offset })), 'courses'));
+    const footerBar = el('div', undefined, 'actions');
+    footerBar.append(pageControls(result.page, offset => navigate(courseQueryUrl({ ...state, offset })), 'courses'));
+    const legacyLink = el('a', 'Historical unassigned sessions', 'button-link quiet');
+    legacyLink.href = '/sessions';
+    footerBar.append(legacyLink);
+    root.append(footerBar);
   }
 
   async function renderCourse(offeringId, activeTab = 'classes') {
@@ -216,9 +221,6 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
     }
     const headerActions = el('div', undefined, 'actions');
     headerActions.append(action('Back to courses', () => navigate(`/courses?semester=${encodeURIComponent(o.semester_id)}`), 'quiet'));
-    if (user.role === 'student') {
-      headerActions.append(action('Open QR scanner', () => navigate('/verify')));
-    }
     headerCard.append(headerActions);
     root.append(headerCard);
 
