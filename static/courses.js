@@ -1,4 +1,4 @@
-export function createAcademicWorkspace({ api, el, field, action, pageControls, notice, noticeError, confirmAction, user, navigate, onCourseReady }) {
+export function createAcademicWorkspace({ api, el, field, action, pageControls, notice, noticeError, confirmAction, user, navigate, onCourseReady, onOverviewReady }) {
   const root = document.querySelector('#academic-panel');
   let generation = 0;
 
@@ -151,18 +151,19 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
     root.append(cards);
     for (const o of result.offerings) {
       const card = el('article', undefined, 'card session-card');
-      const cardMeta = user.role === 'student'
-        ? `${o.summary.sessions} classes · ${o.summary.present} present · ${o.summary.pending} pending review`
-        : `${o.summary.sessions} ${o.summary.sessions === 1 ? 'class session' : 'class sessions'}`;
+      const cardMeta = `${o.summary.sessions} ${o.summary.sessions === 1 ? 'class session' : 'class sessions'}`;
       card.append(
         el('span', o.semester_label, 'step'),
         el('h3', `${o.code} · ${o.title}`),
-        el('p', `Section ${o.section} · ${o.professor_name}${o.boundary_zone && o.boundary_zone !== 'campus' ? ' · Zone: ' + o.boundary_zone : ''}`, 'session-meta'),
+        el('p', `Section ${o.section}`, 'session-meta'),
         el('p', cardMeta),
       );
       if (o.archived) card.append(el('span', 'Archived', 'badge neutral'));
       const footer = el('div', undefined, 'card-footer actions');
-      footer.append(action('Open course', () => navigate(`/courses/${encodeURIComponent(o.id)}`)));
+      footer.append(
+        action('Open course', () => navigate(`/courses/${encodeURIComponent(o.id)}`)),
+        action('Course overview', () => navigate(`/courses/${encodeURIComponent(o.id)}/overview`), 'quiet'),
+      );
       card.append(footer);
       cards.append(card);
     }
@@ -196,39 +197,21 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
 
     const headerCard = el('article', undefined, 'card');
     const overviewMeta = [
-      `Lead professor: ${o.professor_name}`,
+      `Classes: ${o.summary.sessions}`,
       ...(user.role !== 'student' && o.active_students !== undefined ? [`Active students: ${o.active_students}`] : []),
-      ...(o.boundary_zone ? [`Boundary zone: ${o.boundary_zone}`] : []),
     ].join(' · ');
     headerCard.append(
       el('span', `${o.semester_label} · Section ${o.section}`, 'step'),
-      el('h3', 'Course overview'),
       el('p', overviewMeta, 'session-meta'),
     );
-    const counts = el('div', undefined, 'course-counts');
-    if (user.role === 'student') {
-      const labels = {
-        sessions: 'Classes',
-        present: 'Present',
-        late: 'Late (included in present)',
-        absent: 'Reviewed absent',
-        pending: 'Pending review',
-        incomplete: 'Incomplete',
-        open_reviews: 'Open review requests',
-      };
-      for (const [key, label] of Object.entries(labels)) {
-        counts.append(el('span', `${label}: ${o.summary[key]}`, 'badge'));
-      }
-      headerCard.append(counts, el('p', 'These counts reflect your own attendance records in this course.'));
-    } else {
-      counts.append(el('span', `Classes: ${o.summary.sessions}`, 'badge'));
-      headerCard.append(counts);
-    }
     if (o.archived) {
       headerCard.append(el('p', 'Archived course or semester. History and authorised review remain available.', 'badge neutral'));
     }
     const headerActions = el('div', undefined, 'actions');
-    headerActions.append(action('Back to courses', () => navigate(`/courses?semester=${encodeURIComponent(o.semester_id)}`), 'quiet'));
+    headerActions.append(
+      action('Course overview', () => navigate(`/courses/${encodeURIComponent(o.id)}/overview`)),
+      action('Back to courses', () => navigate(`/courses?semester=${encodeURIComponent(o.semester_id)}`), 'quiet'),
+    );
     headerCard.append(headerActions);
     root.append(headerCard);
 
@@ -599,5 +582,376 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
     }));
   }
 
-  return { renderCourses, renderCourse, renderAdminAcademics, attachControls };
+  function svgEl(tag, attrs = {}) {
+    const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
+    return node;
+  }
+
+  function overviewUrl(offeringId, params) {
+    const q = new URLSearchParams();
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== null && v !== undefined && v !== '' && !(k === 'status' && v === 'all') && !(k === 'offset' && Number(v) === 0)) {
+        q.set(k, String(v));
+      }
+    }
+    const qs = q.toString();
+    return qs ? `/courses/${encodeURIComponent(offeringId)}/overview?${qs}` : `/courses/${encodeURIComponent(offeringId)}/overview`;
+  }
+
+  async function renderCourseOverview(offeringId, query = {}) {
+    const ticket = ++generation;
+    root.replaceChildren();
+    const state = {
+      status: query.status || 'all',
+      q: query.q || '',
+      offset: Number(query.offset) || 0,
+    };
+    const data = await api(`/offerings/${encodeURIComponent(offeringId)}/overview?limit=25&offset=${state.offset}&status=${encodeURIComponent(state.status)}&q=${encodeURIComponent(state.q)}`);
+    if (ticket !== generation) return;
+
+    const o = data.offering;
+    const totals = data.totals;
+    if (onOverviewReady) await onOverviewReady(o);
+
+    const seriesMeta = [
+      { key: 'on_time', field: 'present_on_time', label: 'Present (on time)' },
+      { key: 'late', field: 'present_late', label: 'Present (late)' },
+      { key: 'pending', field: 'pending', label: 'Pending review' },
+      { key: 'absent', field: 'absent', label: 'Reviewed absent' },
+      { key: 'incomplete', field: 'incomplete', label: 'Incomplete' },
+    ];
+
+    const headerCard = el('article', undefined, 'card');
+    headerCard.append(el('span', `${o.semester_label} · Section ${o.section}`, 'step'));
+    const kpiGrid = el('div', undefined, 'overview-kpis');
+    const kpiDefs = [
+      { label: 'Classes held', value: totals.sessions_held, status: null },
+      ...(data.scope === 'staff' ? [{ label: 'Active students', value: totals.active_students, status: null }] : []),
+      { label: 'Present (on time)', value: totals.present_on_time, status: 'on_time' },
+      { label: 'Present (late)', value: totals.present_late, status: 'late' },
+      { label: 'Reviewed absent', value: totals.absent, status: 'absent' },
+      { label: 'Pending review', value: totals.pending, status: 'pending' },
+      { label: 'Incomplete', value: totals.incomplete, status: 'incomplete' },
+      { label: 'Open reviews', value: totals.open_reviews, status: 'pending' },
+    ];
+    for (const def of kpiDefs) {
+      const clickable = def.status !== null;
+      const box = el(clickable ? 'button' : 'div', undefined, `kpi-card${clickable ? '' : ' static'}${clickable && state.status === def.status ? ' active' : ''}`);
+      if (clickable) {
+        box.type = 'button';
+        box.addEventListener('click', () => {
+          const next = state.status === def.status ? 'all' : def.status;
+          navigate(overviewUrl(offeringId, { ...state, status: next, offset: 0 })).catch(noticeError);
+        });
+      }
+      box.append(el('span', def.label, 'kpi-label'), el('span', String(def.value), 'kpi-value'));
+      kpiGrid.append(box);
+    }
+    const navActions = el('div', undefined, 'actions');
+    navActions.append(
+      action('Back to course', () => navigate(`/courses/${encodeURIComponent(o.id)}`)),
+      action('All courses', () => navigate(`/courses?semester=${encodeURIComponent(o.semester_id)}`), 'quiet'),
+    );
+    headerCard.append(kpiGrid, navActions);
+    root.append(headerCard);
+
+    if (data.scope === 'student') {
+      const distCard = el('article', undefined, 'card');
+      distCard.append(el('h2', 'Attendance distribution'));
+      const totalClasses = totals.sessions_held;
+      if (totalClasses > 0) {
+        const svg = svgEl('svg', { viewBox: '0 0 600 44', class: 'overview-svg', role: 'img', 'aria-label': 'Attendance status distribution' });
+        let cursor = 0;
+        for (const s of seriesMeta) {
+          const val = totals[s.field] || 0;
+          if (!val) continue;
+          const w = (val / totalClasses) * 600;
+          const dimmed = state.status !== 'all' && state.status !== s.key;
+          svg.append(svgEl('rect', {
+            x: cursor.toFixed(2), y: 6, width: Math.max(2, w).toFixed(2), height: 32, rx: 4,
+            class: `chart-bar-${s.key}${dimmed ? ' chart-dim' : ''}`,
+          }));
+          cursor += w;
+        }
+        const wrap = el('div', undefined, 'overview-chart-wrap');
+        wrap.append(svg);
+        const legend = el('div', undefined, 'chart-legend');
+        for (const s of seriesMeta) {
+          const pill = el('button', undefined, `legend-pill${state.status === s.key ? ' active' : ''}`);
+          pill.type = 'button';
+          pill.append(el('span', undefined, `legend-dot ${s.key}`), `${s.label}: ${totals[s.field]}`);
+          pill.addEventListener('click', () => {
+            const next = state.status === s.key ? 'all' : s.key;
+            navigate(overviewUrl(offeringId, { ...state, status: next, offset: 0 })).catch(noticeError);
+          });
+          legend.append(pill);
+        }
+        distCard.append(legend, wrap);
+      } else {
+        distCard.append(el('p', 'No class sessions recorded yet.'));
+      }
+      root.append(distCard);
+
+      const listCard = el('article', undefined, 'card');
+      listCard.append(el('h2', 'Class session timeline'));
+      const chips = el('div', undefined, 'filter-chips');
+      for (const [val, lbl] of [['all', 'All'], ['on_time', 'On time'], ['late', 'Late'], ['pending', 'Pending review'], ['absent', 'Reviewed absent'], ['incomplete', 'Incomplete']]) {
+        const chip = el('button', lbl, `filter-chip${state.status === val ? ' active' : ''}`);
+        chip.type = 'button';
+        chip.addEventListener('click', () => navigate(overviewUrl(offeringId, { ...state, status: val, offset: 0 })).catch(noticeError));
+        chips.append(chip);
+      }
+      listCard.append(chips);
+      const filtered = data.sessions.filter(s => {
+        if (state.status === 'all') return true;
+        if (state.status === 'on_time') return s.state === 'PRESENT' && s.timing !== 'LATE';
+        if (state.status === 'late') return s.state === 'PRESENT' && s.timing === 'LATE';
+        if (state.status === 'absent') return s.state === 'ABSENT';
+        if (state.status === 'pending') return s.state === 'PENDING_REVIEW' || s.open_review;
+        if (state.status === 'incomplete') return !s.state;
+        return true;
+      });
+      if (filtered.length) {
+        const table = el('table');
+        const head = el('tr');
+        for (const h of ['Date', 'Class', 'Checkpoints', 'Status', '']) head.append(el('th', h));
+        table.append(head);
+        for (const s of filtered) {
+          const tr = el('tr');
+          const statusLabel = s.state
+            ? `${s.state.replaceAll('_', ' ')}${s.timing ? ' · ' + s.timing.replaceAll('_', ' ') : ''}`
+            : (s.checkpoints.length ? `${s.checkpoints.join(' + ')} verified` : 'Incomplete');
+          const linkCell = el('td');
+          const link = el('a', 'Open session', 'button-link quiet');
+          link.href = `/sessions/${encodeURIComponent(s.id)}`;
+          linkCell.append(link);
+          tr.append(
+            el('td', s.held_on || '—'),
+            el('td', s.title),
+            el('td', s.checkpoints.join(' + ') || '—'),
+            el('td', statusLabel),
+            linkCell,
+          );
+          table.append(tr);
+        }
+        const wrap = el('div', undefined, 'table-wrap');
+        wrap.append(table);
+        listCard.append(wrap);
+      } else {
+        listCard.append(el('p', 'No sessions match this filter.'));
+      }
+      root.append(listCard);
+      return;
+    }
+
+    // Staff interactive session breakdown chart
+    const chartCard = el('article', undefined, 'card');
+    chartCard.append(el('h2', 'Attendance by class session'));
+    let sessionScope = 'all';
+    let focusSeries = seriesMeta.some(s => s.key === state.status) ? state.status : 'all';
+    let selectedSessionId = data.sessions.length ? data.sessions[data.sessions.length - 1].id : null;
+
+    const scopeBar = el('div', undefined, 'filter-chips');
+    const legendBar = el('div', undefined, 'chart-legend');
+    const chartWrap = el('div', undefined, 'overview-chart-wrap');
+    const inspector = el('div', undefined, 'chart-inspector');
+    chartCard.append(scopeBar, legendBar, chartWrap, inspector);
+
+    function renderInspector(session) {
+      inspector.replaceChildren();
+      if (!session) {
+        inspector.append(el('p', 'Select a class bar to inspect counts.'));
+        return;
+      }
+      const meta = el('div', undefined, 'chart-inspector-meta');
+      meta.append(el('strong', `${session.held_on ? session.held_on + ' · ' : ''}${session.title}`));
+      const badges = el('div', undefined, 'chart-inspector-counts');
+      badges.append(
+        el('span', `Enrolled: ${session.enrolled}`, 'badge neutral'),
+        el('span', `On time: ${session.present_on_time}`, 'badge'),
+        el('span', `Late: ${session.present_late}`, 'badge pending'),
+        el('span', `Pending: ${session.pending}`, 'badge pending'),
+        el('span', `Reviewed absent: ${session.absent}`, 'badge neutral'),
+        el('span', `Incomplete: ${session.incomplete}`, 'badge neutral'),
+      );
+      meta.append(badges);
+      const openBtn = el('a', 'Open session', 'button-link quiet');
+      openBtn.href = `/sessions/${encodeURIComponent(session.id)}`;
+      inspector.append(meta, openBtn);
+    }
+
+    function renderChart() {
+      scopeBar.replaceChildren();
+      for (const [val, lbl] of [['all', 'All sessions'], ['recent', 'Latest 10'], ['review', 'Needs review']]) {
+        const btn = el('button', lbl, `filter-chip${sessionScope === val ? ' active' : ''}`);
+        btn.type = 'button';
+        btn.addEventListener('click', () => { sessionScope = val; renderChart(); });
+        scopeBar.append(btn);
+      }
+
+      legendBar.replaceChildren();
+      for (const s of seriesMeta) {
+        const pill = el('button', undefined, `legend-pill${focusSeries === s.key ? ' active' : ''}`);
+        pill.type = 'button';
+        pill.append(el('span', undefined, `legend-dot ${s.key}`), s.label);
+        pill.addEventListener('click', () => {
+          focusSeries = focusSeries === s.key ? 'all' : s.key;
+          renderChart();
+        });
+        legendBar.append(pill);
+      }
+
+      let visible = data.sessions;
+      if (sessionScope === 'recent') visible = data.sessions.slice(-10);
+      else if (sessionScope === 'review') visible = data.sessions.filter(s => s.pending > 0 || s.open_reviews > 0 || s.absent > 0);
+
+      chartWrap.replaceChildren();
+      if (!visible.length) {
+        chartWrap.append(el('p', 'No class sessions match this view.'));
+        renderInspector(null);
+        return;
+      }
+      if (!visible.some(s => s.id === selectedSessionId)) selectedSessionId = visible[visible.length - 1].id;
+
+      const maxTotal = Math.max(1, ...visible.map(s => Math.max(s.enrolled, s.present_on_time + s.present_late + s.pending + s.absent + s.incomplete)));
+      const padLeft = 40, padRight = 16, padTop = 18, padBottom = 46;
+      const plotHeight = 190;
+      const slotW = Math.max(54, Math.min(84, Math.floor(680 / Math.max(visible.length, 1))));
+      const svgWidth = Math.max(520, padLeft + padRight + visible.length * slotW);
+      const svgHeight = padTop + plotHeight + padBottom;
+      const svg = svgEl('svg', {
+        viewBox: `0 0 ${svgWidth} ${svgHeight}`,
+        class: 'overview-svg',
+        role: 'img',
+        'aria-label': 'Attendance breakdown across class sessions',
+      });
+
+      const ticks = 4;
+      for (let i = 0; i <= ticks; i++) {
+        const ratio = i / ticks;
+        const y = padTop + plotHeight - ratio * plotHeight;
+        svg.append(svgEl('line', { x1: padLeft, y1: y.toFixed(1), x2: svgWidth - padRight, y2: y.toFixed(1), class: 'chart-grid-line' }));
+        const lbl = svgEl('text', { x: padLeft - 8, y: (y + 4).toFixed(1), 'text-anchor': 'end', class: 'chart-axis-text' });
+        lbl.textContent = String(Math.round(ratio * maxTotal));
+        svg.append(lbl);
+      }
+
+      visible.forEach((session, idx) => {
+        const x0 = padLeft + idx * slotW;
+        const barW = Math.min(36, slotW - 14);
+        const barX = x0 + (slotW - barW) / 2;
+        const group = svgEl('g', {
+          class: `chart-bar-group${session.id === selectedSessionId ? ' selected' : ''}`,
+          tabindex: '0',
+          role: 'button',
+          'aria-label': `${session.held_on || ''} ${session.title}: ${session.present_on_time} on time, ${session.present_late} late, ${session.pending} pending, ${session.absent} absent, ${session.incomplete} incomplete`,
+        });
+        group.append(svgEl('rect', { x: x0 + 3, y: padTop - 4, width: slotW - 6, height: plotHeight + 8, class: 'chart-bar-bg' }));
+
+        let yCursor = padTop + plotHeight;
+        for (const s of seriesMeta) {
+          const val = session[s.field] || 0;
+          if (!val) continue;
+          const segH = (val / maxTotal) * plotHeight;
+          yCursor -= segH;
+          const dimmed = focusSeries !== 'all' && focusSeries !== s.key;
+          group.append(svgEl('rect', {
+            x: barX.toFixed(1),
+            y: yCursor.toFixed(1),
+            width: barW.toFixed(1),
+            height: Math.max(2, segH).toFixed(1),
+            class: `chart-bar-${s.key}${dimmed ? ' chart-dim' : ''}`,
+          }));
+        }
+
+        const labelText = session.held_on ? session.held_on.slice(5) : (session.title.length > 8 ? session.title.slice(0, 7) + '…' : session.title);
+        const caption = svgEl('text', { x: (x0 + slotW / 2).toFixed(1), y: (padTop + plotHeight + 22).toFixed(1), 'text-anchor': 'middle', class: 'chart-axis-text' });
+        caption.textContent = labelText;
+        group.append(caption);
+
+        const selectThis = () => {
+          selectedSessionId = session.id;
+          for (const node of svg.querySelectorAll('.chart-bar-group')) node.classList.toggle('selected', node === group);
+          renderInspector(session);
+        };
+        group.addEventListener('click', selectThis);
+        group.addEventListener('mouseenter', selectThis);
+        group.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); selectThis(); } });
+        svg.append(group);
+      });
+
+      chartWrap.append(svg);
+      renderInspector(visible.find(s => s.id === selectedSessionId) || visible[visible.length - 1]);
+    }
+
+    renderChart();
+    root.append(chartCard);
+
+    // Staff paginated student breakdown table
+    const studentsCard = el('article', undefined, 'card');
+    studentsCard.append(el('h2', 'Student attendance breakdown'));
+    const statusChips = el('div', undefined, 'filter-chips');
+    for (const [val, lbl] of [
+      ['all', 'All students'],
+      ['attention', 'Needs attention'],
+      ['on_time', 'On time'],
+      ['late', 'Late'],
+      ['pending', 'Pending review'],
+      ['absent', 'Reviewed absent'],
+      ['incomplete', 'Incomplete'],
+    ]) {
+      const chip = el('button', lbl, `filter-chip${state.status === val ? ' active' : ''}`);
+      chip.type = 'button';
+      chip.addEventListener('click', () => navigate(overviewUrl(offeringId, { ...state, status: val, offset: 0 })).catch(noticeError));
+      statusChips.append(chip);
+    }
+    const filterForm = el('form', undefined, 'form-row');
+    const searchInput = el('input');
+    searchInput.type = 'search';
+    searchInput.value = state.q;
+    searchInput.placeholder = 'Search by name or reference';
+    const searchBtn = el('button', 'Search students', 'quiet');
+    searchBtn.type = 'submit';
+    filterForm.append(field('Find a student', searchInput), searchBtn);
+    filterForm.addEventListener('submit', e => {
+      e.preventDefault();
+      navigate(overviewUrl(offeringId, { ...state, q: searchInput.value, offset: 0 })).catch(noticeError);
+    });
+    studentsCard.append(statusChips, filterForm);
+
+    if (data.students.length) {
+      const table = el('table');
+      const head = el('tr');
+      for (const h of ['Student', 'Classes', 'On time', 'Late', 'Pending review', 'Reviewed absent', 'Incomplete', 'Open reviews']) {
+        head.append(el('th', h));
+      }
+      table.append(head);
+      for (const s of data.students) {
+        const tr = el('tr');
+        tr.append(
+          el('td', `${s.name} (${s.reference})${s.active ? '' : ' · inactive'}`),
+          el('td', String(s.sessions)),
+          el('td', String(s.present_on_time)),
+          el('td', String(s.present_late)),
+          el('td', String(s.pending)),
+          el('td', String(s.absent)),
+          el('td', String(s.incomplete)),
+          el('td', String(s.open_reviews)),
+        );
+        table.append(tr);
+      }
+      const wrap = el('div', undefined, 'table-wrap');
+      wrap.append(table);
+      studentsCard.append(wrap);
+    } else {
+      studentsCard.append(el('p', 'No students match this filter.'));
+    }
+    if (data.students_page) {
+      studentsCard.append(pageControls(data.students_page, next => navigate(overviewUrl(offeringId, { ...state, offset: next })), 'students'));
+    }
+    root.append(studentsCard);
+  }
+
+  return { renderCourses, renderCourse, renderCourseOverview, renderAdminAcademics, attachControls };
 }

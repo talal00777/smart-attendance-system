@@ -517,6 +517,195 @@ def attach_session(session_id):
     return jsonify({'ok': True})
 
 
+@academics.get('/offerings/<identifier>/overview')
+@require_user()
+def offering_overview(identifier):
+    limit, offset, _, pattern = page_request(default=50)
+    if limit > 100:
+        raise ApiError('Page size must be at most 100.')
+    status_filter = (request.args.get('status') or 'all').strip().lower()
+    valid_statuses = ('all', 'attention', 'on_time', 'late', 'absent', 'pending', 'incomplete')
+    if status_filter not in valid_statuses:
+        raise ApiError('Invalid status filter.')
+    with read_snapshot() as db:
+        row = offering_access(identifier)
+        item = offering_json(row)
+        item['summary'] = summary(identifier)
+        stamp = now()
+        if g.user['role'] == 'student':
+            clauses = ['s.offering_id=?', 'e.user_id=?']
+            rows = list(db.execute(
+                'WITH records AS (' + record_query(clauses) + ''')
+                SELECT s.id,s.title,s.held_on,s.cancelled,s.archived_at,
+                       r.start_stage,r.end_stage,r.result,r.timing,r.open_review
+                FROM records r JOIN class_sessions s ON s.id=r.session_id
+                ORDER BY CASE WHEN s.held_on IS NULL THEN 1 ELSE 0 END,s.held_on ASC,s.created_at ASC,s.id
+                LIMIT 200''',
+                [stamp, stamp, stamp, identifier, g.user['id']],
+            ))
+            sessions_list = []
+            totals = {
+                'sessions_held': len(rows),
+                'present_on_time': 0,
+                'present_late': 0,
+                'absent': 0,
+                'pending': 0,
+                'incomplete': 0,
+                'open_reviews': 0,
+            }
+            for r in rows:
+                state = r['result']
+                timing = r['timing'] if state == 'PRESENT' else None
+                if state == 'PRESENT' and timing == 'LATE':
+                    totals['present_late'] += 1
+                elif state == 'PRESENT':
+                    totals['present_on_time'] += 1
+                elif state == 'ABSENT':
+                    totals['absent'] += 1
+                elif state == 'PENDING_REVIEW':
+                    totals['pending'] += 1
+                else:
+                    totals['incomplete'] += 1
+                if r['open_review']:
+                    totals['open_reviews'] += 1
+                checkpoints = [stage for stage in (r['start_stage'], r['end_stage']) if stage]
+                sessions_list.append({
+                    'id': r['id'],
+                    'title': r['title'],
+                    'held_on': r['held_on'],
+                    'cancelled': bool(r['cancelled']),
+                    'archived': r['archived_at'] is not None,
+                    'checkpoints': checkpoints,
+                    'state': state,
+                    'timing': timing,
+                    'open_review': bool(r['open_review']),
+                })
+            return jsonify({
+                'offering': item,
+                'scope': 'student',
+                'totals': totals,
+                'sessions': sessions_list,
+                'students': [],
+            })
+
+        item['active_students'] = db.execute(
+            'SELECT count(*) FROM course_enrolments ce JOIN users u ON u.id=ce.user_id WHERE ce.offering_id=? AND ce.active=1 AND u.active=1',
+            (identifier,),
+        ).fetchone()[0]
+        s_clauses = ['s.offering_id=?']
+        s_args = [identifier]
+        if g.user['role'] == 'professor':
+            s_clauses.append('(s.professor_id=? OR EXISTS(SELECT 1 FROM offering_instructors oi WHERE oi.offering_id=s.offering_id AND oi.user_id=?))')
+            s_args.extend([g.user['id'], g.user['id']])
+        s_where = ' AND '.join(s_clauses)
+
+        session_rows = list(db.execute(
+            'WITH records AS (' + record_query(s_clauses) + ''')
+            SELECT s.id,s.title,s.held_on,s.cancelled,s.archived_at,
+                   COUNT(r.user_id) AS enrolled,
+                   COALESCE(SUM(CASE WHEN r.result='PRESENT' AND r.timing='ON_TIME' THEN 1 ELSE 0 END),0) AS present_on_time,
+                   COALESCE(SUM(CASE WHEN r.result='PRESENT' AND r.timing='LATE' THEN 1 ELSE 0 END),0) AS present_late,
+                   COALESCE(SUM(CASE WHEN r.result='ABSENT' THEN 1 ELSE 0 END),0) AS absent,
+                   COALESCE(SUM(CASE WHEN r.result='PENDING_REVIEW' THEN 1 ELSE 0 END),0) AS pending,
+                   COALESCE(SUM(CASE WHEN r.user_id IS NOT NULL AND r.result IS NULL THEN 1 ELSE 0 END),0) AS incomplete,
+                   COALESCE(SUM(COALESCE(r.open_review,0)),0) AS open_reviews
+            FROM class_sessions s LEFT JOIN records r ON r.session_id=s.id
+            WHERE ''' + s_where + '''
+            GROUP BY s.id,s.title,s.held_on,s.cancelled,s.archived_at,s.created_at
+            ORDER BY CASE WHEN s.held_on IS NULL THEN 1 ELSE 0 END,s.held_on ASC,s.created_at ASC,s.id
+            LIMIT 100''',
+            [stamp, stamp, stamp, *s_args, *s_args],
+        ))
+        sessions_list = [{
+            'id': r['id'],
+            'title': r['title'],
+            'held_on': r['held_on'],
+            'cancelled': bool(r['cancelled']),
+            'archived': r['archived_at'] is not None,
+            'enrolled': r['enrolled'],
+            'present_on_time': r['present_on_time'],
+            'present_late': r['present_late'],
+            'absent': r['absent'],
+            'pending': r['pending'],
+            'incomplete': r['incomplete'],
+            'open_reviews': r['open_reviews'],
+        } for r in session_rows]
+
+        totals = {
+            'sessions_held': item['summary']['sessions'],
+            'active_students': item['active_students'],
+            'records': item['summary']['records'],
+            'present_on_time': max(0, item['summary']['present'] - item['summary']['late']),
+            'present_late': item['summary']['late'],
+            'absent': item['summary']['absent'],
+            'pending': item['summary']['pending'],
+            'incomplete': item['summary']['incomplete'],
+            'open_reviews': item['summary']['open_reviews'],
+        }
+
+        status_having = {
+            'all': '1=1',
+            'attention': "(COALESCE(SUM(CASE WHEN r.user_id IS NOT NULL AND (r.result IN ('ABSENT','PENDING_REVIEW') OR r.result IS NULL) THEN 1 ELSE 0 END),0) > 0 OR COALESCE(SUM(COALESCE(r.open_review,0)),0) > 0)",
+            'on_time': "COALESCE(SUM(CASE WHEN r.result='PRESENT' AND r.timing='ON_TIME' THEN 1 ELSE 0 END),0) > 0",
+            'late': "COALESCE(SUM(CASE WHEN r.result='PRESENT' AND r.timing='LATE' THEN 1 ELSE 0 END),0) > 0",
+            'absent': "COALESCE(SUM(CASE WHEN r.result='ABSENT' THEN 1 ELSE 0 END),0) > 0",
+            'pending': "COALESCE(SUM(CASE WHEN r.result='PENDING_REVIEW' THEN 1 ELSE 0 END),0) > 0",
+            'incomplete': "COALESCE(SUM(CASE WHEN r.user_id IS NOT NULL AND r.result IS NULL THEN 1 ELSE 0 END),0) > 0",
+        }[status_filter]
+
+        can_view_roster = bool(item['can_manage'] or item['instructor_role'] == 'ta')
+        membership_clause = (
+            '(EXISTS(SELECT 1 FROM course_enrolments ce WHERE ce.offering_id=? AND ce.user_id=u.id AND ce.active=1) '
+            'OR EXISTS(SELECT 1 FROM enrolments e JOIN class_sessions s ON s.id=e.session_id WHERE e.user_id=u.id AND ' + s_where + '))'
+            if can_view_roster
+            else 'EXISTS(SELECT 1 FROM enrolments e JOIN class_sessions s ON s.id=e.session_id WHERE e.user_id=u.id AND ' + s_where + ')'
+        )
+        membership_args = ([identifier, *s_args] if can_view_roster else [*s_args])
+
+        student_rows = list(db.execute(
+            'WITH records AS (' + record_query(s_clauses) + ''')
+            SELECT u.id,u.reference,u.name,u.active,
+                   COUNT(r.session_id) AS sessions,
+                   COALESCE(SUM(CASE WHEN r.result='PRESENT' AND r.timing='ON_TIME' THEN 1 ELSE 0 END),0) AS present_on_time,
+                   COALESCE(SUM(CASE WHEN r.result='PRESENT' AND r.timing='LATE' THEN 1 ELSE 0 END),0) AS present_late,
+                   COALESCE(SUM(CASE WHEN r.result='ABSENT' THEN 1 ELSE 0 END),0) AS absent,
+                   COALESCE(SUM(CASE WHEN r.result='PENDING_REVIEW' THEN 1 ELSE 0 END),0) AS pending,
+                   COALESCE(SUM(CASE WHEN r.user_id IS NOT NULL AND r.result IS NULL THEN 1 ELSE 0 END),0) AS incomplete,
+                   COALESCE(SUM(COALESCE(r.open_review,0)),0) AS open_reviews
+            FROM users u
+            LEFT JOIN records r ON r.user_id=u.id
+            WHERE (LOWER(u.name) LIKE ? ESCAPE '\\' OR LOWER(u.reference) LIKE ? ESCAPE '\\')
+              AND ''' + membership_clause + '''
+            GROUP BY u.id,u.reference,u.name,u.active
+            HAVING ''' + status_having + '''
+            ORDER BY u.reference,u.id
+            LIMIT ? OFFSET ?''',
+            [stamp, stamp, stamp, *s_args, pattern, pattern, *membership_args, limit + 1, offset],
+        ))
+        students_list = [{
+            'id': r['id'],
+            'reference': r['reference'],
+            'name': r['name'],
+            'active': bool(r['active']),
+            'sessions': r['sessions'],
+            'present_on_time': r['present_on_time'],
+            'present_late': r['present_late'],
+            'absent': r['absent'],
+            'pending': r['pending'],
+            'incomplete': r['incomplete'],
+            'open_reviews': r['open_reviews'],
+        } for r in student_rows[:limit]]
+
+        return jsonify({
+            'offering': item,
+            'scope': 'staff',
+            'totals': totals,
+            'sessions': sessions_list,
+            'students': students_list,
+            'students_page': page_info(student_rows, limit, offset),
+        })
+
+
 @academics.get('/offerings/<identifier>/register')
 @require_user('admin', 'professor')
 def course_register(identifier):

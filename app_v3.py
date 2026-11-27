@@ -199,6 +199,7 @@ def create_app(test_config=None):
     @app.get('/verify')
     @app.get('/courses')
     @app.get('/courses/<offering_id>')
+    @app.get('/courses/<offering_id>/overview')
     @app.get('/sessions')
     @app.get('/sessions/<session_id>')
     @app.get('/exports')
