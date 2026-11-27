@@ -151,11 +151,14 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
     root.append(cards);
     for (const o of result.offerings) {
       const card = el('article', undefined, 'card session-card');
+      const cardMeta = user.role === 'student'
+        ? `${o.summary.sessions} classes · ${o.summary.present} present · ${o.summary.pending} pending review`
+        : `${o.summary.sessions} ${o.summary.sessions === 1 ? 'class session' : 'class sessions'}`;
       card.append(
         el('span', o.semester_label, 'step'),
         el('h3', `${o.code} · ${o.title}`),
         el('p', `Section ${o.section} · ${o.professor_name}${o.boundary_zone && o.boundary_zone !== 'campus' ? ' · Zone: ' + o.boundary_zone : ''}`, 'session-meta'),
-        el('p', `${o.summary.sessions} classes · ${o.summary.present} present · ${o.summary.pending} pending review`),
+        el('p', cardMeta),
       );
       if (o.archived) card.append(el('span', 'Archived', 'badge neutral'));
       const footer = el('div', undefined, 'card-footer actions');
@@ -192,30 +195,35 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
     const tab = validTabs.includes(activeTab) ? activeTab : 'classes';
 
     const headerCard = el('article', undefined, 'card');
+    const overviewMeta = [
+      `Lead professor: ${o.professor_name}`,
+      ...(user.role !== 'student' && o.active_students !== undefined ? [`Active students: ${o.active_students}`] : []),
+      ...(o.boundary_zone ? [`Boundary zone: ${o.boundary_zone}`] : []),
+    ].join(' · ');
     headerCard.append(
       el('span', `${o.semester_label} · Section ${o.section}`, 'step'),
       el('h3', 'Course overview'),
-      el('p', `Lead professor: ${o.professor_name}${o.boundary_zone ? ' · Boundary zone: ' + o.boundary_zone : ''}`, 'session-meta'),
+      el('p', overviewMeta, 'session-meta'),
     );
     const counts = el('div', undefined, 'course-counts');
-    const labels = {
-      sessions: 'Classes',
-      present: 'Present',
-      late: 'Late (included in present)',
-      absent: 'Reviewed absent',
-      pending: 'Pending review',
-      incomplete: 'Incomplete',
-      open_reviews: 'Open review requests',
-    };
-    for (const [key, label] of Object.entries(labels)) {
-      counts.append(el('span', `${label}: ${o.summary[key]}`, 'badge'));
+    if (user.role === 'student') {
+      const labels = {
+        sessions: 'Classes',
+        present: 'Present',
+        late: 'Late (included in present)',
+        absent: 'Reviewed absent',
+        pending: 'Pending review',
+        incomplete: 'Incomplete',
+        open_reviews: 'Open review requests',
+      };
+      for (const [key, label] of Object.entries(labels)) {
+        counts.append(el('span', `${label}: ${o.summary[key]}`, 'badge'));
+      }
+      headerCard.append(counts, el('p', 'These counts reflect your own attendance records in this course.'));
+    } else {
+      counts.append(el('span', `Classes: ${o.summary.sessions}`, 'badge'));
+      headerCard.append(counts);
     }
-    headerCard.append(
-      counts,
-      el('p', user.role === 'student'
-        ? 'These counts reflect your own attendance records in this course.'
-        : `Counts cover student records in sessions you can manage.${o.active_students !== undefined ? ` Active students: ${o.active_students}.` : ''}`),
-    );
     if (o.archived) {
       headerCard.append(el('p', 'Archived course or semester. History and authorised review remain available.', 'badge neutral'));
     }
