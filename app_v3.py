@@ -196,7 +196,18 @@ def create_app(test_config=None):
         return jsonify({'state': 'INTERNAL_ERROR', 'message': 'An unexpected server error occurred. Retry shortly; no absence was created.'}), 500
 
     @app.get('/')
-    def index():
+    @app.get('/verify')
+    @app.get('/courses')
+    @app.get('/courses/<offering_id>')
+    @app.get('/sessions')
+    @app.get('/sessions/<session_id>')
+    @app.get('/exports')
+    @app.get('/account')
+    @app.get('/admin/academics')
+    @app.get('/admin/boundaries')
+    @app.get('/admin/accounts')
+    @app.get('/admin/audit')
+    def index(**_kwargs):
         return render_template('v3.html', is_production=app.config['ENVIRONMENT'] == 'production')
 
     @app.get('/health')

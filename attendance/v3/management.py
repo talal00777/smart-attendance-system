@@ -594,11 +594,48 @@ def resolve_review(session_id):
     return jsonify({'ok': True})
 
 
+AUDIT_CATEGORIES = {
+    'auth': (
+        'INVITATION_CREATED', 'PASSKEY_REGISTERED', 'CREDENTIAL_REVOKED',
+        'ADDITIONAL_DEVICE_INVITED', 'CREDENTIAL_RECOVERY', 'OPERATOR_CREDENTIAL_RECOVERY',
+    ),
+    'attendance': (
+        'CHECKPOINT_VERIFIED', 'IN_PERSON_VERIFIED', 'REVIEW_REQUESTED', 'ATTENDANCE_REVIEWED',
+    ),
+    'courses': (
+        'SEMESTER_CREATED', 'SEMESTER_UPDATED', 'SEMESTER_ARCHIVED', 'SEMESTER_RESTORED',
+        'COURSE_CREATED', 'COURSE_UPDATED', 'COURSE_ARCHIVED', 'COURSE_RESTORED',
+        'OFFERING_CREATED', 'OFFERING_UPDATED', 'OFFERING_ARCHIVED', 'OFFERING_RESTORED',
+        'OFFERING_INSTRUCTOR_ADDED', 'OFFERING_INSTRUCTOR_REMOVED', 'OFFERING_PROFESSOR_CHANGED',
+        'COURSE_ENROLLED', 'COURSE_WITHDRAWN', 'COURSE_BULK_ENROLLED',
+    ),
+    'sessions': (
+        'SESSION_CREATED', 'SESSION_UPDATED', 'SESSION_CANCELLED', 'SESSION_ARCHIVED',
+        'SESSION_RESTORED', 'SESSION_COURSE_ASSIGNED', 'STUDENT_ENROLLED',
+        'WINDOW_OPENED', 'WINDOW_CLOSED', 'WINDOW_CANCELLED',
+    ),
+    'boundaries': ('BOUNDARY_VERSION_CREATED',),
+    'accounts': (
+        'USER_CREATED', 'USER_UPDATED', 'USERS_BULK_PROVISIONED',
+        'STUDENT_DEACTIVATED', 'STUDENT_REACTIVATED', 'USER_DEACTIVATED', 'USER_REACTIVATED',
+    ),
+    'exports': ('PERSONAL_DATA_EXPORTED', 'RETENTION_APPLIED'),
+}
+_ACTION_TO_CATEGORY = {action: cat for cat, actions in AUDIT_CATEGORIES.items() for action in actions}
+
+
 @management.get('/audit')
 @require_user('admin')
 def audit_log():
     limit, offset, query, pattern = page_request(default=50)
+    category = (request.args.get('category') or '').strip().lower()
+    if category and category != 'all' and category not in AUDIT_CATEGORIES:
+        raise ApiError('Invalid audit category.')
     clauses, values = [], []
+    if category and category != 'all':
+        cat_actions = AUDIT_CATEGORIES[category]
+        clauses.append('a.action IN (' + ','.join('?' for _ in cat_actions) + ')')
+        values.extend(cat_actions)
     if request.args.get('action'):
         clauses.append('a.action=?'); values.append(request.args['action'].strip())
     if request.args.get('actor_id'):
@@ -613,4 +650,23 @@ def audit_log():
         rows = db.execute('''SELECT a.*, u.reference AS actor_reference, u.name AS actor_name
             FROM audit a LEFT JOIN users u ON u.id=a.actor_id''' + where +
             ' ORDER BY a.id DESC LIMIT ? OFFSET ?', (*values, limit+1, offset)).fetchall()
-    return jsonify({'audit': [dict(row) for row in rows[:limit]], 'page': page_info(rows, limit, offset)})
+        counts_raw = db.execute('SELECT action, COUNT(*) AS cnt FROM audit GROUP BY action').fetchall()
+    category_counts = {cat: 0 for cat in AUDIT_CATEGORIES}
+    total = 0
+    for r in counts_raw:
+        total += r['cnt']
+        cat = _ACTION_TO_CATEGORY.get(r['action'])
+        if cat:
+            category_counts[cat] += r['cnt']
+    category_counts['all'] = total
+    items = []
+    for row in rows[:limit]:
+        entry = dict(row)
+        entry['category'] = _ACTION_TO_CATEGORY.get(entry['action'], 'other')
+        items.append(entry)
+    return jsonify({
+        'audit': items,
+        'categories': list(AUDIT_CATEGORIES.keys()),
+        'category_counts': category_counts,
+        'page': page_info(rows, limit, offset),
+    })

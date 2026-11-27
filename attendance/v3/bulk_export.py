@@ -3,7 +3,7 @@ import csv
 import io
 import sqlite3
 
-from flask import Blueprint, Response, current_app, g, jsonify
+from flask import Blueprint, Response, current_app, g, jsonify, request
 
 from .academics import offering_access, record_query
 from .attendance import assess_attendance_batch
@@ -278,9 +278,43 @@ def personal_data_export():
         for item in enrolments:
             item['attendance'], _ = att_map[(user_id, item['session_id'])]
             item['review_request'] = reviews.get(item['session_id'])
+    section = (request.args.get('section') or '').strip().lower()
+    fmt = (request.args.get('format') or 'json').strip().lower()
+    valid_sections = ('', 'all', 'profile', 'credentials', 'courses', 'sessions', 'attempts')
+    if section not in valid_sections:
+        raise ApiError('Invalid export section.')
+    if fmt not in ('json', 'csv'):
+        raise ApiError('Export format must be json or csv.')
     with transaction() as db:
-        audit(db, user_id, 'PERSONAL_DATA_EXPORTED', user_id)
-    return jsonify({
+        audit(db, user_id, 'PERSONAL_DATA_EXPORTED', user_id, {'section': section or 'all', 'format': fmt})
+    safe_ref = ''.join(ch for ch in profile['reference'] if ch.isalnum() or ch in '-_')[:32] or 'account'
+    if fmt == 'csv':
+        target_section = section if section and section != 'all' else 'sessions'
+        if target_section == 'profile':
+            return _csv_response(f'{safe_ref}-profile.csv',
+                ['reference', 'name', 'role', 'active', 'created_at'],
+                [[profile['reference'], profile['name'], profile['role'], 'yes' if profile['active'] else 'no', profile['created_at']]])
+        if target_section == 'credentials':
+            return _csv_response(f'{safe_ref}-passkeys.csv',
+                ['id', 'label', 'type', 'status', 'created_at', 'last_used_at'],
+                [[c['id'][:16], c['label'], 'synced' if c['backed_up'] else 'device-bound',
+                  'revoked' if c['revoked'] else 'active', c['created_at'], c['last_used_at'] or ''] for c in creds])
+        if target_section == 'courses':
+            return _csv_response(f'{safe_ref}-courses.csv',
+                ['semester', 'code', 'title', 'section', 'status', 'joined_at'],
+                [[c['semester'], c['code'], c['title'], c['section'], 'enrolled' if c['active'] else 'withdrawn', c['joined_at']] for c in courses])
+        if target_section == 'attempts':
+            return _csv_response(f'{safe_ref}-attempts.csv',
+                ['session_id', 'stage', 'status', 'outcome', 'geofence_result', 'accepted_at', 'completed_at'],
+                [[a['session_id'], a['stage'], a['status'], a['outcome'] or '', a['geofence_result'] or '',
+                  a['accepted_at'], a['completed_at'] or ''] for a in attempts])
+        return _csv_response(f'{safe_ref}-attendance.csv',
+            ['held_on', 'title', 'checkpoints', 'state', 'timing', 'confirmed', 'review_reason'],
+            [[s['held_on'] or '', s['title'], ' + '.join(s['attendance']['checkpoints']),
+              s['attendance']['state'] or 'INCOMPLETE', s['attendance']['timing'] or '',
+              'yes' if s['attendance']['confirmed'] else 'no',
+              (s['review_request']['reason'] if s.get('review_request') else '')] for s in enrolments])
+    payload = {
         'exported_at': stamp,
         'privacy_note': 'Raw student coordinates and biometric data are never collected or stored by this application.',
         'profile': profile,
@@ -288,4 +322,10 @@ def personal_data_export():
         'course_enrolments': courses,
         'sessions': enrolments,
         'attempt_outcomes': attempts,
-    })
+    }
+    if section and section != 'all':
+        key_map = {'profile': 'profile', 'credentials': 'credentials', 'courses': 'course_enrolments',
+                   'sessions': 'sessions', 'attempts': 'attempt_outcomes'}
+        return jsonify({'exported_at': stamp, 'section': section, 'privacy_note': payload['privacy_note'],
+                        key_map[section]: payload[key_map[section]]})
+    return jsonify(payload)
