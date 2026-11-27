@@ -218,6 +218,19 @@ def qr(window_id):
                     'expires_at': expires_at, 'closes_at': window['closes_at'], 'server_time': stamp})
 
 
+def _stage_already_verified(db, user_id, session_id, stage):
+    return (
+        db.execute(
+            'SELECT 1 FROM checkpoints WHERE user_id=? AND session_id=? AND stage=? LIMIT 1',
+            (user_id, session_id, stage),
+        ).fetchone() is not None
+        or db.execute(
+            'SELECT 1 FROM in_person_verifications WHERE user_id=? AND session_id=? AND stage=? LIMIT 1',
+            (user_id, session_id, stage),
+        ).fetchone() is not None
+    )
+
+
 @attendance_api.post('/attempts')
 @require_user('student')
 def redeem():
@@ -250,6 +263,8 @@ def redeem():
         if (reason != TimingReason.ACCEPTABLE or window['closed_at'] is not None
                 or not token_row['issued_at'] <= stamp < token_row['expires_at']):
             raise ApiError('QR expired or checkpoint closed. Scan again if it is open.', 409, 'QR_EXPIRED')
+        if _stage_already_verified(db, g.user['id'], window['session_id'], window['stage']):
+            raise ApiError(f"{window['stage']} checkpoint is already verified for this session.", 409, 'ALREADY_VERIFIED')
         boundary = resolve_session_boundary(db, session)
         if boundary is None:
             raise ApiError('A campus boundary must be configured by an administrator.', 409, 'CONFIG_REQUIRED')
@@ -309,6 +324,12 @@ def complete(attempt_id):
             return jsonify({'ok': True, 'duplicate': True, 'attendance': derive(db, g.user['id'], attempt['session_id'], stamp=pre_stamp)})
         if attempt['status'] != 'OPEN':
             raise ApiError('Attempt is closed. Rescan an open checkpoint or request review.', 409, 'ATTEMPT_CLOSED')
+        if _stage_already_verified(db, g.user['id'], attempt['session_id'], attempt['stage']):
+            db.execute(
+                "UPDATE attempts SET status='CANCELLED',outcome='ALREADY_VERIFIED',review_required=0,completed_at=? WHERE id=?",
+                (pre_stamp, attempt_id),
+            )
+            raise ApiError(f"{attempt['stage']} checkpoint is already verified for this session.", 409, 'ALREADY_VERIFIED')
         window = db.execute('SELECT * FROM windows WHERE id=?', (attempt['window_id'],)).fetchone()
         session = db.execute('SELECT * FROM class_sessions WHERE id=?', (attempt['session_id'],)).fetchone()
         timing = AcceptedAttemptTiming(instant(attempt['accepted_at']))
