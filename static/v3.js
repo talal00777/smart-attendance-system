@@ -277,7 +277,7 @@ bind('#trial-register-form', async form => {
     if (error?.passkeyErrorName === 'NotAllowedError' && performance.now() < expiresAtMs && $('#trial-passkey-retry')) {
       pendingTrialReg = { challenge_id, options, label: values.label || '', expiresAtMs, form };
       $('#trial-passkey-retry').hidden = false;
-      notice('Your browser needs a direct tap to open passkey setup. Tap "Tap to continue passkey setup" now (under 60 seconds).', true, true);
+      notice('Your browser needs a direct tap to open passkey setup. Select "Continue passkey setup" now.', true, true);
       return;
     }
     throw error;

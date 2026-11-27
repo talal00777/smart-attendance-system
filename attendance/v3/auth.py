@@ -146,9 +146,8 @@ def register_options():
 
 @auth.post('/auth/trial-register/options')
 def trial_register_options():
-    """Opt-in classroom trial self-registration: Name + Neptun code -> real WebAuthn passkey (student role only)."""
     if not current_app.config.get('ENABLE_TRIAL_SIGNUP'):
-        raise ApiError('Classroom trial self-registration is disabled.', 403, 'TRIAL_DISABLED')
+        raise ApiError('Self-registration is disabled.', 403, 'TRIAL_DISABLED')
     limited('registration', client_ip(), current_app.config['AUTH_RATE_LIMIT'])
     data = body()
     name = text(data, 'name', 120)
@@ -190,7 +189,7 @@ def trial_register_options():
 @require_user('admin', 'professor')
 def trial_landing_qr():
     if not current_app.config.get('ENABLE_TRIAL_SIGNUP'):
-        raise ApiError('Classroom trial self-registration is disabled.', 403, 'TRIAL_DISABLED')
+        raise ApiError('Self-registration is disabled.', 403, 'TRIAL_DISABLED')
     url = current_app.config['ORIGIN'] + '/'
     image = qrcode.make(url, image_factory=qrcode.image.svg.SvgPathImage, border=4)
     stream = io.BytesIO()

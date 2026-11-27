@@ -37,24 +37,24 @@
   <section id="auth-panel" class="grid two">
     {% if trial_signup %}
     <article class="card">
-      <span class="step">01 / CLASSROOM SIGN-UP</span>
-      <h2>Student classroom registration</h2>
-      <p>Enter your name and Neptun code, then complete device passkey setup (fingerprint, face or PIN). Open in Chrome (Android) or Safari (iPhone).</p>
+      <span class="step">01 / REGISTRATION</span>
+      <h2>Student registration</h2>
+      <p>Register with your name, Neptun code, and passkey.</p>
       <form id="trial-register-form">
-        <label>Full name<input name="name" id="trial-name" required maxlength="120" placeholder="e.g. Anna Kovács" autocomplete="name"></label>
-        <label>Neptun code<input name="reference" id="trial-reference" required maxlength="30" placeholder="e.g. ABC123" autocomplete="off"></label>
-        <details><summary>Optional device label</summary><div class="details-body"><label>Device label<input name="label" id="trial-device-label" maxlength="80" placeholder="e.g. Android phone or iPhone"></label></div></details>
+        <label>Full name<input name="name" id="trial-name" required maxlength="120" autocomplete="name"></label>
+        <label>Neptun code<input name="reference" id="trial-reference" required maxlength="30" autocomplete="off"></label>
+        <details><summary>Optional device label</summary><div class="details-body"><label>Device label<input name="label" id="trial-device-label" maxlength="80"></label></div></details>
         <button>Register with passkey</button>
       </form>
       <div id="trial-passkey-retry" class="actions" hidden>
-        <button id="continue-trial-passkey" type="button">Tap to continue passkey setup</button>
+        <button id="continue-trial-passkey" type="button">Continue passkey setup</button>
       </div>
       <details>
-        <summary>Register with an invitation code (staff / operator)</summary>
+        <summary>Register with an invitation code</summary>
         <div class="details-body">
           <form id="register-form">
             <label>Enrolment invitation<input name="invitation" id="invitation" type="password" required autocomplete="off"></label>
-            <label>Device label (optional)<input name="label" id="device-label" maxlength="80" placeholder="e.g. Classroom laptop"></label>
+            <label>Device label (optional)<input name="label" id="device-label" maxlength="80"></label>
             <button class="quiet">Register with invitation</button>
           </form>
         </div>
@@ -236,14 +236,13 @@
       <div id="accounts-tab-provision">
         {% if trial_signup %}
         <article id="trial-qr-card" class="card">
-          <h2>Classroom registration QR (static)</h2>
-          <p>Project this static QR code so students can open the application on their phones and register with their name, Neptun code, and passkey. Then enrol them together from <strong>Courses → Course roster</strong>.</p>
+          <h2>Registration QR</h2>
           <div class="qr-layout">
-            <img id="trial-qr-image" alt="Static classroom landing page QR">
+            <img id="trial-qr-image" alt="Registration QR">
             <div class="stack">
               <p id="trial-qr-url" class="invitation"></p>
               <div class="actions">
-                <button id="fullscreen-trial-qr" type="button">Fullscreen Classroom QR</button>
+                <button id="fullscreen-trial-qr" type="button">Fullscreen QR</button>
               </div>
             </div>
           </div>

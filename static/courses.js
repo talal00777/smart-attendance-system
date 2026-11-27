@@ -287,7 +287,7 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
           if (!refs.length) { notice('No registered student accounts found yet.', true); return; }
           if (!await confirmAction(`Enrol all ${refs.length} active registered student(s) into ${o.code} (Section ${o.section})?`)) return;
           const res = await api(`/offerings/${o.id}/enrol/bulk`, { references: refs });
-          notice(`Enrolled ${res.enrolled.length} student(s) into ${o.code}. Create a class session under Classes to include them.`);
+          notice(`Enrolled ${res.enrolled.length} student(s) into ${o.code}.`);
           await loadRoster();
         }, 'quiet'));
       }
