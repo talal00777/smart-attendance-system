@@ -195,7 +195,7 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
     if (canSettings) validTabs.push('settings');
     const tab = validTabs.includes(activeTab) ? activeTab : 'classes';
 
-    const headerCard = el('article', undefined, 'card');
+    const headerCard = el('article', undefined, 'card card-stack');
     const overviewMeta = [
       `Classes: ${o.summary.sessions}`,
       ...(user.role !== 'student' && o.active_students !== undefined ? [`Active students: ${o.active_students}`] : []),
@@ -245,7 +245,7 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
   }
 
   async function renderCourseRosterTab(o, ticket) {
-    const card = el('article', undefined, 'card');
+    const card = el('article', undefined, 'card card-stack');
     card.append(el('h2', 'Course roster'));
     if (o.can_manage && !o.archived) {
       const enrolRow = el('div', undefined, 'form-row');
@@ -312,7 +312,7 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
   }
 
   async function renderCourseRegisterTab(o, ticket) {
-    const card = el('article', undefined, 'card');
+    const card = el('article', undefined, 'card card-stack');
     card.append(el('h2', 'Course attendance register'));
     const regForm = el('form', undefined, 'form-row');
     const search = el('input');
@@ -363,7 +363,7 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
       wrap.append(table);
       content.append(wrap);
       if (!result.students.length) content.append(el('p', 'No student records match this view.'));
-      const pagers = el('div', undefined, 'actions');
+      const pagers = el('div', undefined, 'actions pagination');
       pagers.append(
         pageControls(result.page, next => loadRegister(next, sessionOffset), 'register students'),
         pageControls(result.session_page, next => loadRegister(offset, next), 'class dates'),
@@ -379,7 +379,7 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
       const grid = el('div', undefined, 'grid two');
       root.append(grid);
 
-      const teamCard = el('article', undefined, 'card');
+      const teamCard = el('article', undefined, 'card card-stack');
       teamCard.append(el('h2', 'Co-instructors & TAs'));
       const refInput = el('input');
       refInput.placeholder = 'Professor reference';
@@ -420,7 +420,7 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
       await loadTeam();
       if (ticket !== generation) return;
 
-      const editCard = el('article', undefined, 'card');
+      const editCard = el('article', undefined, 'card card-stack');
       editCard.append(el('h2', 'Section & boundary zone'));
       const secInput = el('input');
       secInput.value = o.section;
@@ -439,7 +439,7 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
     }
 
     if (user.role === 'admin' && !o.archived) {
-      const reassignCard = el('article', undefined, 'card');
+      const reassignCard = el('article', undefined, 'card card-stack');
       reassignCard.append(el('h2', 'Change assigned professor'));
       const select = await picker(reassignCard, '/users?role=professor&active=active', 'users', 'New professor', u => `${u.name} (${u.reference})`);
       if (ticket !== generation) return;
@@ -454,7 +454,7 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
     }
 
     if (o.can_administer) {
-      const archiveCard = el('article', undefined, 'card');
+      const archiveCard = el('article', undefined, 'card card-stack');
       archiveCard.append(
         el('h2', o.archived_at ? 'Restore offering' : 'Archive offering'),
         el('p', 'Archiving preserves attendance history and review access while blocking new class sessions and checkpoints.'),
@@ -516,7 +516,7 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
     const manageGrid = el('div', undefined, 'grid two');
     root.append(manageGrid);
     for (const [path, key, label] of [['/semesters', 'semesters', 'Manage semester'], ['/courses', 'courses', 'Manage catalogue course']]) {
-      const card = el('article', undefined, 'card');
+      const card = el('article', undefined, 'card card-stack');
       card.append(el('h2', label));
       const choice = await picker(card, path, key, label, item => `${item.label || item.code}${item.archived_at ? ' (archived)' : ''}`);
       if (ticket !== generation) return;
@@ -622,7 +622,7 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
       { key: 'incomplete', field: 'incomplete', label: 'Incomplete' },
     ];
 
-    const headerCard = el('article', undefined, 'card');
+    const headerCard = el('article', undefined, 'card card-stack');
     headerCard.append(el('span', `${o.semester_label} · Section ${o.section}`, 'step'));
     const kpiGrid = el('div', undefined, 'overview-kpis');
     const kpiDefs = [
@@ -657,7 +657,7 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
     root.append(headerCard);
 
     if (data.scope === 'student') {
-      const distCard = el('article', undefined, 'card');
+      const distCard = el('article', undefined, 'card card-stack');
       distCard.append(el('h2', 'Attendance distribution'));
       const totalClasses = totals.sessions_held;
       if (totalClasses > 0) {
@@ -693,7 +693,7 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
       }
       root.append(distCard);
 
-      const listCard = el('article', undefined, 'card');
+      const listCard = el('article', undefined, 'card card-stack');
       listCard.append(el('h2', 'Class session timeline'));
       const chips = el('div', undefined, 'filter-chips');
       for (const [val, lbl] of [['all', 'All'], ['on_time', 'On time'], ['late', 'Late'], ['pending', 'Pending review'], ['absent', 'Reviewed absent'], ['incomplete', 'Incomplete']]) {
@@ -746,7 +746,7 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
     }
 
     // Staff interactive session breakdown chart
-    const chartCard = el('article', undefined, 'card');
+    const chartCard = el('article', undefined, 'card card-stack');
     chartCard.append(el('h2', 'Attendance by class session'));
     let sessionScope = 'all';
     let focusSeries = seriesMeta.some(s => s.key === state.status) ? state.status : 'all';
@@ -815,10 +815,10 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
       if (!visible.some(s => s.id === selectedSessionId)) selectedSessionId = visible[visible.length - 1].id;
 
       const maxTotal = Math.max(1, ...visible.map(s => Math.max(s.enrolled, s.present_on_time + s.present_late + s.pending + s.absent + s.incomplete)));
-      const padLeft = 40, padRight = 16, padTop = 18, padBottom = 46;
-      const plotHeight = 190;
-      const slotW = Math.max(54, Math.min(84, Math.floor(680 / Math.max(visible.length, 1))));
-      const svgWidth = Math.max(520, padLeft + padRight + visible.length * slotW);
+      const padLeft = 44, padRight = 20, padTop = 18, padBottom = 42;
+      const plotHeight = 200;
+      const slotW = Math.max(58, Math.min(92, Math.floor(760 / Math.max(visible.length, 1))));
+      const svgWidth = Math.max(820, padLeft + padRight + visible.length * slotW);
       const svgHeight = padTop + plotHeight + padBottom;
       const svg = svgEl('svg', {
         viewBox: `0 0 ${svgWidth} ${svgHeight}`,
@@ -827,7 +827,7 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
         'aria-label': 'Attendance breakdown across class sessions',
       });
 
-      const ticks = 4;
+      const ticks = Math.min(4, maxTotal);
       for (let i = 0; i <= ticks; i++) {
         const ratio = i / ticks;
         const y = padTop + plotHeight - ratio * plotHeight;
@@ -889,7 +889,7 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
     root.append(chartCard);
 
     // Staff paginated student breakdown table
-    const studentsCard = el('article', undefined, 'card');
+    const studentsCard = el('article', undefined, 'card card-stack');
     studentsCard.append(el('h2', 'Student attendance breakdown'));
     const statusChips = el('div', undefined, 'filter-chips');
     for (const [val, lbl] of [

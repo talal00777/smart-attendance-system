@@ -56,7 +56,7 @@ function field(label, input) {
   return node;
 }
 function pageControls(page, change, label) {
-  const controls = el('div', undefined, 'actions');
+  const controls = el('div', undefined, 'actions pagination');
   if (!page) return controls;
   const previous = action(`Previous ${label}`, () => change(Math.max(0, page.offset - page.limit)), 'quiet');
   const next = action(`Next ${label}`, () => change(page.next_offset), 'quiet');
@@ -124,8 +124,10 @@ function forceSignOut(message = 'Your session ended (signed in elsewhere, expire
   courseFilter = null;
   cachedExportData = null;
   $('#workspace').hidden = true;
-  $('#logout').hidden = true;
-  $('#nav-home').hidden = true;
+  if ($('#app-shell')) $('#app-shell').hidden = true;
+  if ($('#landing-shell')) $('#landing-shell').hidden = false;
+  if ($('#sidebar-role-links')) $('#sidebar-role-links').replaceChildren();
+  $('#app-sidebar')?.classList.remove('nav-open');
   $('#breadcrumb').hidden = true;
   $('#identity').textContent = '';
   $('#intro-hero').hidden = false;
@@ -346,11 +348,88 @@ function setBreadcrumb(items) {
   bar.hidden = false;
 }
 
+const ICON_PATHS = {
+  book: ['M4 5.5A2.5 2.5 0 016.5 3H20v17H6.5A2.5 2.5 0 004 22V5.5z', 'M4 18.5A2.5 2.5 0 016.5 16H20'],
+  calendar: ['M4 6h16v14H4z', 'M8 3v4', 'M16 3v4', 'M4 10h16'],
+  download: ['M12 4v11', 'M7.5 11.5L12 16l4.5-4.5', 'M5 19h14'],
+  key: ['M8 14a4 4 0 100-8 4 4 0 000 8z', 'M11.5 10H21v3', 'M17 10v3'],
+  layers: ['M12 3l9 4.5-9 4.5-9-4.5L12 3z', 'M3 12l9 4.5 9-4.5', 'M3 16.5L12 21l9-4.5'],
+  map: ['M12 21s-6-5.2-6-10a6 6 0 1112 0c0 4.8-6 10-6 10z', 'M12 13a2 2 0 100-4 2 2 0 000 4z'],
+  users: ['M16 19v-1.5a3.5 3.5 0 00-3.5-3.5h-5A3.5 3.5 0 004 17.5V19', 'M10 10a3.5 3.5 0 100-7 3.5 3.5 0 000 7z', 'M20 19v-1.5a3 3 0 00-2.2-2.9', 'M16 3.4a3.2 3.2 0 010 6.2'],
+  shield: ['M12 3l7 3v5c0 5-3.2 8.7-7 10-3.8-1.3-7-5-7-10V6l7-3z', 'M9.5 12.2l1.8 1.8 3.5-3.8'],
+  history: ['M4 12a8 8 0 108-8c-2.8 0-5.2 1.4-6.6 3.5', 'M4 4v4h4', 'M12 8v4l2.8 1.8'],
+};
+
+function uiIcon(name) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('class', 'ui-icon');
+  for (const d of (ICON_PATHS[name] || [])) {
+    const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    p.setAttribute('d', d);
+    svg.append(p);
+  }
+  return svg;
+}
+
+function buildSidebar() {
+  const host = $('#sidebar-role-links');
+  if (!host || !me) return;
+  host.replaceChildren();
+  let items = [];
+  if (me.role === 'student') {
+    items = [
+      { href: '/courses', label: 'Courses', icon: 'book', match: p => p === 'courses' || p === 'course' || p === 'course-overview' || p === 'session' },
+      { href: '/account', label: 'My account', icon: 'key', match: p => p === 'account' },
+    ];
+  } else if (me.role === 'professor') {
+    items = [
+      { href: '/courses', label: 'Teaching', icon: 'book', match: p => p === 'courses' || p === 'course' || p === 'course-overview' || p === 'session' },
+      { href: '/exports', label: 'Reports & CSV', icon: 'download', match: p => p === 'exports' },
+      { href: '/account', label: 'My account', icon: 'key', match: p => p === 'account' },
+    ];
+  } else {
+    items = [
+      { href: '/courses', label: 'Courses', icon: 'book', match: p => p === 'courses' || p === 'course' || p === 'course-overview' || p === 'session' },
+      { href: '/admin/academics', label: 'Academic setup', icon: 'layers', match: p => p === 'admin-academics' },
+      { href: '/admin/boundaries', label: 'Campus boundaries', icon: 'map', match: p => p === 'admin-boundaries' },
+      { href: '/admin/accounts', label: 'Accounts & access', icon: 'users', match: p => p === 'admin-accounts' },
+      { href: '/admin/audit', label: 'Audit log', icon: 'shield', match: p => p === 'admin-audit' },
+      { href: '/sessions', label: 'Unlinked sessions', icon: 'history', match: p => p === 'sessions' },
+      { href: '/exports', label: 'Reports & CSV', icon: 'download', match: p => p === 'exports' },
+      { href: '/account', label: 'My account', icon: 'key', match: p => p === 'account' },
+    ];
+  }
+  for (const item of items) {
+    const a = el('a', undefined, 'rail-link');
+    a.href = item.href;
+    a.dataset.railHref = item.href;
+    a._match = item.match;
+    a.append(uiIcon(item.icon), el('span', item.label));
+    host.append(a);
+  }
+}
+
+function updateSidebarActive() {
+  const isHome = currentRoute.page === 'dashboard';
+  $('#nav-home')?.classList.toggle('active', isHome);
+  for (const link of document.querySelectorAll('#sidebar-role-links .rail-link')) {
+    link.classList.toggle('active', Boolean(link._match?.(currentRoute.page)));
+  }
+  $('#app-sidebar')?.classList.remove('nav-open');
+  if ($('#sidebar-toggle')) $('#sidebar-toggle').setAttribute('aria-expanded', 'false');
+}
+
+$('#sidebar-toggle')?.addEventListener('click', () => {
+  const open = $('#app-sidebar').classList.toggle('nav-open');
+  $('#sidebar-toggle').setAttribute('aria-expanded', String(open));
+});
+
 function setHeader(eyebrow, title, breadcrumbs = null) {
   $('#workspace-eyebrow').textContent = eyebrow;
   $('#workspace-title').textContent = title;
-  const isHome = currentRoute.page === 'dashboard';
-  $('#nav-home').classList.toggle('active', isHome);
+  updateSidebarActive();
   setBreadcrumb(breadcrumbs);
 }
 
@@ -368,10 +447,12 @@ function hideAllViews() {
   $('#session-pagination')?.remove();
 }
 
-function makeDashTile(eyebrow, title, description, buttons) {
+function makeDashTile(iconName, category, title, description, buttons) {
   const card = el('article', undefined, 'dash-card');
   const top = el('div');
-  top.append(el('span', eyebrow, 'step'), el('h3', title), el('p', description));
+  const head = el('div', undefined, 'dash-card-head');
+  head.append(uiIcon(iconName), el('span', category, 'block-tag'));
+  top.append(head, el('h3', title), el('p', description));
   const actions = el('div', undefined, 'actions');
   for (const btn of buttons) {
     const a = el('a', btn.label, `button-link${btn.quiet ? ' quiet' : ''}`);
@@ -387,25 +468,24 @@ async function renderDashboard(ticket) {
   container.replaceChildren();
   const grid = el('div', undefined, 'dash-grid');
   if (me.role === 'student') {
-    setHeader('STUDENT DASHBOARD', `Welcome, ${me.name}`);
+    setHeader('STUDENT WORKSPACE', `Welcome, ${me.name}`);
     grid.append(
-      makeDashTile('01 / COURSES & ATTENDANCE', 'My courses', 'Open an enrolled course and select its class session to scan classroom QR codes, view attendance, and request review.', [
+      makeDashTile('book', 'Courses', 'My courses', 'Open an enrolled course and its class session to verify attendance, view history, or request review.', [
         { label: 'Open my courses', href: '/courses' },
       ]),
-      makeDashTile('02 / PRIVACY & KEYS', 'My passkeys & data', 'Inspect your registered passkeys and download categorized CSV or JSON attendance exports.', [
+      makeDashTile('key', 'Security & Data', 'My passkeys & data', 'Inspect your registered passkeys and download categorized CSV or JSON attendance exports.', [
         { label: 'Passkeys & data export', href: '/account', quiet: true },
       ]),
     );
     container.append(grid);
     container.hidden = false;
-    // Surface any live open course session directly so students can jump straight to that specific session.
     try {
       const data = await api('/sessions?scope=active&limit=25&offset=0');
       if (ticket !== routeGeneration) return;
       const live = (data.sessions || []).filter(s => !s.cancelled && s.windows.some(w => w.open));
       if (live.length) {
-        const liveCard = el('article', undefined, 'card');
-        liveCard.append(el('span', 'LIVE RIGHT NOW', 'step'), el('h3', 'Open attendance checkpoints'));
+        const liveCard = el('article', undefined, 'card live-card');
+        liveCard.append(el('span', 'LIVE NOW', 'block-tag'), el('h3', 'Open attendance checkpoints'));
         for (const s of live) {
           const openWindows = s.windows.filter(w => w.open);
           const doneStages = s.attendance?.checkpoints || [];
@@ -430,37 +510,37 @@ async function renderDashboard(ticket) {
     } catch { /* Non-fatal dashboard live check */ }
     return;
   } else if (me.role === 'professor') {
-    setHeader('PROFESSOR DASHBOARD', `Welcome, ${me.name}`);
+    setHeader('FACULTY WORKSPACE', `Welcome, ${me.name}`);
     grid.append(
-      makeDashTile('01 / COURSES & CHECKPOINTS', 'My teaching', 'Select a course to create class sessions, open START/END checkpoints, display projector QR codes, and manage rosters.', [
+      makeDashTile('book', 'Teaching', 'My teaching', 'Select a course to create class sessions, open START/END checkpoints, display projector QR codes, and manage rosters.', [
         { label: 'Open my teaching', href: '/courses' },
       ]),
-      makeDashTile('02 / REPORTS', 'Reports & CSV exports', 'Download formula-safe attendance sheets by course register or class session.', [
+      makeDashTile('download', 'Reports', 'Reports & CSV exports', 'Download formula-safe attendance sheets by course register or class session.', [
         { label: 'Open exports', href: '/exports', quiet: true },
       ]),
-      makeDashTile('03 / ACCOUNT', 'My passkeys & data', 'Inspect your enrolled passkeys and personal data export.', [
+      makeDashTile('key', 'Account', 'My passkeys & data', 'Inspect your enrolled passkeys and personal data export.', [
         { label: 'Passkeys & data', href: '/account', quiet: true },
       ]),
     );
   } else {
-    setHeader('ADMINISTRATOR DASHBOARD', `Welcome, ${me.name}`);
+    setHeader('ADMINISTRATION', `Welcome, ${me.name}`);
     grid.append(
-      makeDashTile('01 / COURSES', 'Courses & offerings', 'Browse all semester offerings, course rosters, teaching teams, and registers.', [
+      makeDashTile('book', 'Courses', 'Courses & offerings', 'Browse semester offerings, course rosters, teaching teams, and registers.', [
         { label: 'Open courses', href: '/courses' },
       ]),
-      makeDashTile('02 / ACADEMICS', 'Academic setup', 'Create, rename, or archive semesters, catalogue courses, and semester offerings.', [
+      makeDashTile('layers', 'Academics', 'Academic setup', 'Create, rename, or archive semesters, catalogue courses, and semester offerings.', [
         { label: 'Open academic setup', href: '/admin/academics' },
       ]),
-      makeDashTile('03 / GEOFENCE', 'Campus boundaries', 'Review active zones, save new circle or polygon versions, and test location.', [
+      makeDashTile('map', 'Geofence', 'Campus boundaries', 'Review active zones, save circle or polygon versions, and test location.', [
         { label: 'Manage boundaries', href: '/admin/boundaries' },
       ]),
-      makeDashTile('04 / USERS & KEYS', 'Accounts & access', 'Provision single or bulk CSV accounts, recover passkeys, and manage status.', [
+      makeDashTile('users', 'Directory', 'Accounts & access', 'Provision single or bulk CSV accounts, recover passkeys, and manage status.', [
         { label: 'Manage accounts', href: '/admin/accounts' },
       ]),
-      makeDashTile('05 / OVERSIGHT', 'Audit log & integrations', 'Inspect categorized audit trails by event type and view OIDC/LTI 1.3 status.', [
+      makeDashTile('shield', 'Oversight', 'Audit log & integrations', 'Inspect categorized audit trails by event type and view OIDC/LTI 1.3 status.', [
         { label: 'Open audit log', href: '/admin/audit', quiet: true },
       ]),
-      makeDashTile('06 / TOOLS', 'Historical sessions, exports & account', 'Map legacy unlinked sessions to courses, download CSV reports, or inspect your passkeys.', [
+      makeDashTile('history', 'Records', 'Historical sessions, exports & account', 'Map unlinked sessions to courses, download CSV reports, or inspect your passkeys.', [
         { label: 'Historical sessions', href: '/sessions', quiet: true },
         { label: 'Exports', href: '/exports', quiet: true },
         { label: 'My account', href: '/account', quiet: true },
@@ -1791,8 +1871,12 @@ async function showSession(id) {
     duration.max = '1440';
     duration.value = '5';
     duration.setAttribute('aria-label', `${stage} duration in minutes`);
+    const durWrap = el('div', undefined, 'input-unit-wrap');
+    durWrap.append(duration, el('span', 'min', 'input-unit'));
+    const durLabel = el('label', 'Duration', 'compact-field');
+    durLabel.append(durWrap);
     const actionsRow = el('div', undefined, 'form-row');
-    actionsRow.append(field('Duration in minutes', duration), action(`Open ${stage}`, async () => {
+    actionsRow.append(durLabel, action(`Open ${stage}`, async () => {
       await api(`/sessions/${id}/windows`, { stage, duration_seconds: Number(duration.value) * 60 });
       notice(`${stage} checkpoint opened.`);
       await showSession(id);
@@ -1816,7 +1900,8 @@ async function showSession(id) {
         await showSession(id);
       }, 'danger'));
     }
-    row.append(actionsRow, btnRow);
+    row.append(actionsRow);
+    if (btnRow.childElementCount) row.append(btnRow);
     cpGrid.append(row);
   }
   controls.append(cpGrid);
@@ -1929,48 +2014,52 @@ async function loadRoster(id, offset = 0) {
     rowsHost.append(wrap);
     if (!attendance.length) rowsHost.append(el('p', 'No students enrolled yet.'));
     else if (!filtered.length) rowsHost.append(el('p', 'No students match this filter.'));
-    for (const student of filtered) {
-      const req = student.review_reason ? { reason: student.review_reason } : null;
-      const details = el('details');
-      details.append(el('summary', `Review / in-person fallback: ${student.name}${req ? ' · ' + req.reason.replaceAll('_', ' ') : ''}`));
-      const body = el('div', undefined, 'details-body stack');
-      const select = el('select');
-      select.setAttribute('aria-label', `Reviewed result for ${student.reference}`);
-      for (const [value, label] of [['PRESENT:ON_TIME', 'Present · on time'], ['PRESENT:LATE', 'Present · late'], ['ABSENT:', 'Absent (human decision)'], ['PENDING_REVIEW:', 'Pending review']]) {
-        const option = el('option', label);
-        option.value = value;
-        select.append(option);
+    if (filtered.length) {
+      const accordions = el('div', undefined, 'review-accordions');
+      for (const student of filtered) {
+        const req = student.review_reason ? { reason: student.review_reason } : null;
+        const details = el('details');
+        details.append(el('summary', `Review / in-person fallback: ${student.name}${req ? ' · ' + req.reason.replaceAll('_', ' ') : ''}`));
+        const body = el('div', undefined, 'details-body stack');
+        const select = el('select');
+        select.setAttribute('aria-label', `Reviewed result for ${student.reference}`);
+        for (const [value, label] of [['PRESENT:ON_TIME', 'Present · on time'], ['PRESENT:LATE', 'Present · late'], ['ABSENT:', 'Absent (human decision)'], ['PENDING_REVIEW:', 'Pending review']]) {
+          const option = el('option', label);
+          option.value = value;
+          select.append(option);
+        }
+        const reason = el('input');
+        reason.maxLength = 300;
+        const revRow = el('div', undefined, 'form-row');
+        revRow.append(field('Reviewed outcome', select), field('Reason (no precise location or biometric data)', reason), action('Save reviewed result', async () => {
+          const [state, timing] = select.value.split(':');
+          await api(`/sessions/${id}/review`, { student_id: student.id, state, timing: timing || null, reason: reason.value });
+          notice('Reviewed result saved with audit evidence.');
+          await loadRoster(id, offset);
+        }));
+        const ipStage = el('select');
+        for (const [v, l] of [['START', 'START checkpoint'], ['END', 'END checkpoint'], ['BOTH', 'Both START & END']]) {
+          const opt = el('option', l);
+          opt.value = v;
+          ipStage.append(opt);
+        }
+        const ipReason = el('select');
+        for (const [v, l] of [['ACCESSIBILITY', 'Accessibility accommodation'], ['DEVICE_UNAVAILABLE', 'No phone / dead battery'], ['TECHNICAL_FAILURE', 'Device/browser failure']]) {
+          const opt = el('option', l);
+          opt.value = v;
+          ipReason.append(opt);
+        }
+        const ipRow = el('div', undefined, 'form-row');
+        ipRow.append(field('In-person fallback stage', ipStage), field('Fallback reason', ipReason), action('Verify in person', async () => {
+          await api(`/sessions/${id}/in-person`, { student_id: student.id, stage: ipStage.value, reason: ipReason.value });
+          notice('In-person verification recorded with audit evidence.');
+          await loadRoster(id, offset);
+        }, 'quiet'));
+        body.append(revRow, ipRow);
+        details.append(body);
+        accordions.append(details);
       }
-      const reason = el('input');
-      reason.maxLength = 300;
-      const revRow = el('div', undefined, 'form-row');
-      revRow.append(field('Reviewed outcome', select), field('Reason (no precise location or biometric data)', reason), action('Save reviewed result', async () => {
-        const [state, timing] = select.value.split(':');
-        await api(`/sessions/${id}/review`, { student_id: student.id, state, timing: timing || null, reason: reason.value });
-        notice('Reviewed result saved with audit evidence.');
-        await loadRoster(id, offset);
-      }));
-      const ipStage = el('select');
-      for (const [v, l] of [['START', 'START checkpoint'], ['END', 'END checkpoint'], ['BOTH', 'Both START & END']]) {
-        const opt = el('option', l);
-        opt.value = v;
-        ipStage.append(opt);
-      }
-      const ipReason = el('select');
-      for (const [v, l] of [['ACCESSIBILITY', 'Accessibility accommodation'], ['DEVICE_UNAVAILABLE', 'No phone / dead battery'], ['TECHNICAL_FAILURE', 'Device/browser failure']]) {
-        const opt = el('option', l);
-        opt.value = v;
-        ipReason.append(opt);
-      }
-      const ipRow = el('div', undefined, 'form-row');
-      ipRow.append(field('In-person fallback stage', ipStage), field('Fallback reason', ipReason), action('Verify in person', async () => {
-        await api(`/sessions/${id}/in-person`, { student_id: student.id, stage: ipStage.value, reason: ipReason.value });
-        notice('In-person verification recorded with audit evidence.');
-        await loadRoster(id, offset);
-      }, 'quiet'));
-      body.append(revRow, ipRow);
-      details.append(body);
-      rowsHost.append(details);
+      rowsHost.append(accordions);
     }
   }
 
@@ -2111,11 +2200,12 @@ async function boot() {
     return;
   }
   $('#identity').textContent = `${me.name} · ${me.role}`;
+  if ($('#landing-shell')) $('#landing-shell').hidden = true;
+  if ($('#app-shell')) $('#app-shell').hidden = false;
   $('#intro-hero').hidden = true;
   $('#auth-panel').hidden = true;
   $('#workspace').hidden = false;
-  $('#logout').hidden = false;
-  $('#nav-home').hidden = false;
+  buildSidebar();
   academic = createAcademicWorkspace({
     api, el, field, action, pageControls, notice, noticeError, confirmAction, user: me, navigate, onCourseReady, onOverviewReady,
   });
