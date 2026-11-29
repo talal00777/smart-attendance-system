@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Smart Attendance · Classroom</title>
+  <link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='logo.svg') }}">
   <link rel="stylesheet" href="{{ url_for('static', filename='v3.css') }}">
   <script type="module" src="{{ url_for('static', filename='v3.js') }}"></script>
 </head>
@@ -22,7 +23,7 @@
 <div id="landing-shell" class="landing-shell">
   <div class="landing-frame">
   <section id="intro-hero" class="landing-brand">
-    <a class="brand brand-lg" href="/"><span class="brand-mark" aria-hidden="true">S</span><span class="brand-name">Smart Attendance</span></a>
+    <a class="brand brand-lg" href="/"><img class="brand-mark" src="{{ url_for('static', filename='logo.svg') }}" alt="" aria-hidden="true"><span class="brand-name">Smart Attendance</span></a>
     <div class="landing-copy">
       <p class="landing-kicker">ATTENDANCE PORTAL</p>
       <h1>Your classroom.<br>Your presence.</h1>
@@ -70,7 +71,7 @@
 <div id="app-shell" class="app-shell" hidden>
   <aside id="app-sidebar" class="sidebar" aria-label="Primary navigation">
     <div class="sidebar-head">
-      <a id="brand-link" class="brand" href="/"><span class="brand-mark" aria-hidden="true">S</span><span class="brand-name">Smart Attendance</span></a>
+      <a id="brand-link" class="brand" href="/"><img class="brand-mark" src="{{ url_for('static', filename='logo.svg') }}" alt="" aria-hidden="true"><span class="brand-name">Smart Attendance</span></a>
       <button id="sidebar-toggle" class="sidebar-toggle" type="button" aria-expanded="false" aria-controls="sidebar-role-links">Menu</button>
     </div>
     <nav id="sidebar-nav" class="sidebar-nav" aria-label="Workspace sections">
