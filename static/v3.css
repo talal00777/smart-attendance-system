@@ -62,17 +62,10 @@ body {
 }
 
 .brand-mark {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 38px;
-  height: 38px;
-  border-radius: 5px;
-  background: var(--gold);
-  color: var(--forest);
-  font-family: var(--font-serif);
-  font-size: 22px;
-  font-weight: 700;
+  display: block;
+  width: 40px;
+  height: 40px;
+  object-fit: contain;
   flex-shrink: 0;
 }
 
@@ -85,9 +78,8 @@ body {
 }
 
 .brand-lg .brand-mark {
-  width: 42px;
-  height: 42px;
-  font-size: 24px;
+  width: 48px;
+  height: 48px;
 }
 
 .brand-lg .brand-name {
