@@ -34,8 +34,8 @@ def import_sqlite(source_path):
     counts = {}
     with closing(sqlite3.connect(source_path.as_uri() + '?mode=ro', uri=True)) as source:
         source.execute('BEGIN')
-        if source.execute('SELECT version FROM v3_metadata').fetchall() != [(4,)]:
-            raise ValueError('Source must be v3 SQLite schema 4; migrate it offline first.')
+        if source.execute('SELECT version FROM v3_metadata').fetchall() != [(5,)]:
+            raise ValueError('Source must be v3 SQLite schema 5; migrate it offline first.')
         if source.execute('PRAGMA integrity_check').fetchone()[0] != 'ok' or source.execute('PRAGMA foreign_key_check').fetchone():
             raise ValueError('Source integrity check failed.')
         with transaction() as db:

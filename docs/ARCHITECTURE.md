@@ -63,7 +63,7 @@ START alone remains incomplete. The application does not infer absence or miscon
 
 ## Storage and concurrency
 
-[SQLite](../attendance/v3/schema.sql) is the default local backend. Setting `ATTENDANCE_DATABASE_URL` selects [PostgreSQL](../attendance/v3/schema_postgres.sql). Both use schema version 4 and enforce one cryptographic checkpoint per student/session/stage, separate audited in-person fallback evidence, and one attendance record per student/session.
+[SQLite](../attendance/v3/schema.sql) is the default local backend. Setting `ATTENDANCE_DATABASE_URL` selects [PostgreSQL](../attendance/v3/schema_postgres.sql). Both use schema version 5, bind login sessions to their authenticating passkey (`credential_id`), and enforce one cryptographic checkpoint per student/session/stage, separate audited in-person fallback evidence, and one attendance record per student/session.
 
 SQLite serializes writes with `BEGIN IMMEDIATE`. PostgreSQL uses a bounded connection pool per worker and transaction-scoped advisory locks in canonical order (`user` sorted by ID -> `challenge` -> `academic:structure` -> `offering` -> `session`). Session creation, course enrolment and QR issuance take shared locks rather than stalling concurrent classes or students; administrative archive operations take exclusive structure locks. Mutable state is read again after acquiring the relevant lock. Dashboard and roster reads use consistent batched read-only snapshots.
 
@@ -87,7 +87,7 @@ Sessions can be archived after their acceptance windows and live attempts have e
 
 Administrators can deactivate student, professor or administrator accounts with a recorded reason (with self-deactivation and last-active-administrator protection). Deactivation revokes access, invalidates invitations and cancels unfinished verification while preserving history. Reactivation requires a fresh sign-in. Permanent deletion is not implemented.
 
-Existing schema-1/2/3 SQLite and schema-2/3 PostgreSQL databases require an offline migration. Unmapped sessions retain their IDs, owners and records under Existing sessions. Administrators can map an idle session to an offering with a matching professor and course membership for every enrolled student.
+Existing schema-1/2/3/4 SQLite and schema-2/3/4 PostgreSQL databases require an offline migration. Unmapped sessions retain their IDs, owners and records under Existing sessions. Administrators can map an idle session to an offering with a matching professor and course membership for every enrolled student.
 
 ## Deployment boundaries
 

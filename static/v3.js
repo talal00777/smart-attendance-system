@@ -1376,13 +1376,13 @@ async function renderStudents() {
         item.append(el('span', `${cred.label || cred.id.slice(0, 10) + '…'} · ${cred.backed_up ? 'Synced' : 'Device-bound'} · ${cred.revoked ? 'Revoked' : 'Active'}`));
         if (!cred.revoked) {
           item.append(action('Revoke key', async () => {
-            if (!await confirmAction(`Revoke this passkey for ${account.reference}? Active sign-in sessions for this account will end and open verification attempts will be cancelled. Other passkeys stay active.`)) return;
+            if (!await confirmAction(`Revoke this passkey for ${account.reference}? Active sign-in sessions and open verification attempts started with this passkey (plus any legacy unbound sessions) will end. Active sessions on other passkeys remain signed in.`)) return;
             const res = await api(`/users/${account.id}/credentials/${encodeURIComponent(cred.id)}/revoke`, { reason: 'Administrator individual credential revocation' });
             if (res && res.session_revoked) {
               forceSignOut('Passkey revoked. Sign in again with another active passkey.');
               return;
             }
-            notice('Passkey revoked. Active sign-in sessions ended and open verification attempts were cancelled.');
+            notice('Passkey revoked. Active sessions on that passkey ended; other passkeys remain signed in.');
             await loadCredentials();
           }, 'danger'));
         }

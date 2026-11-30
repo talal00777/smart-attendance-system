@@ -164,9 +164,13 @@ def require_user(*roles):
         @wraps(fn)
         def wrapper(*args, **kwargs):
             session_hash = digest(request.cookies.get('attendance_session', ''))
-            row = get_db().execute('''SELECT u.*, s.hash AS login_hash,s.csrf_hash,s.expires_at
+            row = get_db().execute('''SELECT u.*, s.hash AS login_hash, s.csrf_hash, s.expires_at,
+                s.credential_id AS login_credential_id
                 FROM login_sessions s JOIN users u ON u.id=s.user_id
-                WHERE s.hash=? AND u.active=1 AND s.expires_at>?''', (session_hash, now())).fetchone()
+                WHERE s.hash=? AND u.active=1 AND s.expires_at>?
+                  AND (s.credential_id IS NULL OR EXISTS(
+                      SELECT 1 FROM credentials c WHERE c.id=s.credential_id AND c.user_id=u.id AND c.revoked=0))''',
+                (session_hash, now())).fetchone()
             if row is None:
                 raise ApiError('Sign in with your registered passkey.', 401, 'AUTH_REQUIRED')
             if roles and row['role'] not in roles:

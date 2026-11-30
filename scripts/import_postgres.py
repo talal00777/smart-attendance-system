@@ -1,4 +1,4 @@
-"""Copy an offline schema-3 SQLite database into an empty PostgreSQL destination."""
+"""Copy an offline schema-5 SQLite database into an empty PostgreSQL destination."""
 import argparse
 import json
 from pathlib import Path

@@ -1,8 +1,8 @@
--- PostgreSQL schema 4. Epoch seconds are DOUBLE PRECISION to preserve the
+-- PostgreSQL schema 5. Epoch seconds are DOUBLE PRECISION to preserve the
 -- existing timestamp contract and exact five/sixty-second arithmetic.
 -- Boolean flags remain checked SMALLINT/INTEGER values for API/data parity.
-CREATE TABLE v3_metadata (version INTEGER PRIMARY KEY CHECK(version=4));
-INSERT INTO v3_metadata VALUES(4);
+CREATE TABLE v3_metadata (version INTEGER PRIMARY KEY CHECK(version=5));
+INSERT INTO v3_metadata VALUES(5);
 CREATE TABLE users (
  id TEXT PRIMARY KEY, reference TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
  role TEXT NOT NULL CHECK(role IN ('student','professor','admin')),
@@ -22,7 +22,8 @@ CREATE TABLE credentials (
 );
 CREATE TABLE login_sessions (
  hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), csrf_hash TEXT NOT NULL,
- expires_at DOUBLE PRECISION NOT NULL, created_at DOUBLE PRECISION NOT NULL
+ expires_at DOUBLE PRECISION NOT NULL, created_at DOUBLE PRECISION NOT NULL,
+ credential_id TEXT REFERENCES credentials(id)
 );
 CREATE TABLE auth_challenges (
  id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('registration','login')),
@@ -147,3 +148,4 @@ CREATE INDEX IF NOT EXISTS review_session_open ON review_requests(session_id,ope
 CREATE INDEX IF NOT EXISTS qr_expires ON qr_tokens(expires_at);
 CREATE INDEX IF NOT EXISTS challenge_expires ON auth_challenges(expires_at);
 CREATE INDEX IF NOT EXISTS rate_started ON rate_limits(started_at);
+CREATE INDEX IF NOT EXISTS login_credential ON login_sessions(user_id,credential_id,expires_at);

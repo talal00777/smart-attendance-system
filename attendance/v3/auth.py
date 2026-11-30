@@ -61,7 +61,7 @@ def auth_options(db, user_id, challenge=None, timeout=60000):
     )
 
 
-def verify_assertion(db, assertion, challenge, user_id=None, stamp=None):
+def verify_assertion(db, assertion, challenge, user_id=None, stamp=None, *, return_credential=False):
     if not isinstance(assertion, dict) or not isinstance(assertion.get('id'), str):
         raise ApiError('Invalid passkey assertion.', 400, 'VERIFICATION_FAILED')
     owner = db.execute('SELECT user_id FROM credentials WHERE id=?', (assertion['id'],)).fetchone()
@@ -89,10 +89,10 @@ def verify_assertion(db, assertion, challenge, user_id=None, stamp=None):
     used_at = now() if stamp is None else stamp
     db.execute('UPDATE credentials SET sign_count=?,backed_up=?,last_used_at=? WHERE id=?',
                (verified.new_sign_count, int(verified.credential_backed_up), used_at, credential['id']))
-    return credential['user_id']
+    return (credential['user_id'], credential['id']) if return_credential else credential['user_id']
 
 
-def new_login(db, user_id, stamp=None):
+def new_login(db, user_id, stamp=None, credential_id=None):
     token, csrf = uid(), uid()
     stamp = now() if stamp is None else stamp
     old = request.cookies.get('attendance_session')
@@ -100,8 +100,8 @@ def new_login(db, user_id, stamp=None):
         # Keep hash rows for attempt foreign keys, but revoke their validity.
         db.execute('UPDATE login_sessions SET expires_at=CASE WHEN expires_at<? THEN expires_at ELSE ? END WHERE hash=?',
                    (stamp, stamp, digest(old)))
-    db.execute('INSERT INTO login_sessions(hash,user_id,csrf_hash,expires_at,created_at) VALUES(?,?,?,?,?)',
-               (digest(token), user_id, digest(csrf), stamp + current_app.config['LOGIN_TTL'], stamp))
+    db.execute('INSERT INTO login_sessions(hash,user_id,csrf_hash,expires_at,created_at,credential_id) VALUES(?,?,?,?,?,?)',
+               (digest(token), user_id, digest(csrf), stamp + current_app.config['LOGIN_TTL'], stamp, credential_id))
     response = jsonify({'ok': True, 'csrf': csrf})
     secure = current_app.config['ORIGIN'].startswith('https://')
     response.set_cookie('attendance_session', token, httponly=True, secure=secure, samesite='Strict',
@@ -197,7 +197,7 @@ def register_complete():
         db.execute('UPDATE invitations SET used_at=? WHERE hash=?', (stamp, challenge['invitation_hash']))
         audit(db, challenge['user_id'], PASSKEY_REGISTERED, challenge['user_id'],
               {'purpose': challenge['purpose'], 'backed_up': bool(verified.credential_backed_up)}, stamp=stamp)
-        response = new_login(db, challenge['user_id'], stamp=stamp)
+        response = new_login(db, challenge['user_id'], stamp=stamp, credential_id=cred_id)
     return response
 
 
@@ -233,7 +233,7 @@ def login_complete():
         if challenge is None or challenge['used'] or now() >= challenge['expires_at']:
             raise ApiError('Login challenge expired or already used.', 400, 'CHALLENGE_EXPIRED')
         stamp = now()
-        user_id = verify_assertion(db, credential, bytes(challenge['challenge']), stamp=stamp)
+        user_id, cred_id = verify_assertion(db, credential, bytes(challenge['challenge']), stamp=stamp, return_credential=True)
         action_ph = ','.join('?' for _ in LOGIN_INVALIDATION_ACTIONS)
         audit_inv = db.execute(
             f'SELECT max(created_at) FROM audit WHERE target=? AND action IN ({action_ph})',
@@ -255,7 +255,7 @@ def login_complete():
         if stamp >= challenge['expires_at']:
             raise ApiError('Login deadline expired.', 400, 'CHALLENGE_EXPIRED')
         db.execute('UPDATE auth_challenges SET used=1 WHERE id=?', (challenge['id'],))
-        response = new_login(db, user_id, stamp=stamp)
+        response = new_login(db, user_id, stamp=stamp, credential_id=cred_id)
     return response
 
 
@@ -321,15 +321,20 @@ def revoke_single_credential(user_id, cred_id):
         db.execute('UPDATE credentials SET revoked=1,revoked_at=?,revoked_by=? WHERE id=?',
                    (stamp, g.user['id'], cred_id))
         revoked_sessions = db.execute(
-            'UPDATE login_sessions SET expires_at=? WHERE user_id=? AND expires_at>?',
-            (stamp, user_id, stamp),
+            'UPDATE login_sessions SET expires_at=? WHERE user_id=? AND (credential_id=? OR credential_id IS NULL) AND expires_at>?',
+            (stamp, user_id, cred_id, stamp),
         ).rowcount
         db.execute('UPDATE auth_challenges SET used=1 WHERE user_id=? AND used=0', (user_id,))
         cancelled_attempts = db.execute(
-            "UPDATE attempts SET status='CANCELLED',outcome='VERIFICATION_FAILED',review_required=1 WHERE user_id=? AND status='OPEN'",
-            (user_id,),
+            """UPDATE attempts SET status='CANCELLED',outcome='VERIFICATION_FAILED',review_required=1
+               WHERE user_id=? AND status='OPEN'
+                 AND login_hash IN (
+                     SELECT hash FROM login_sessions
+                     WHERE user_id=? AND (credential_id=? OR credential_id IS NULL)
+                 )""",
+            (user_id, user_id, cred_id),
         ).rowcount
-        caller_session_revoked = user_id == g.user['id']
+        caller_session_revoked = (user_id == g.user['id']) and (g.user['login_credential_id'] in (cred_id, None))
         audit(
             db,
             g.user['id'],

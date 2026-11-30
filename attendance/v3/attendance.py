@@ -335,8 +335,11 @@ def redeem():
 
 def owned_attempt(db, attempt_id, stamp=None):
     stamp = now() if stamp is None else stamp
-    if db.execute('SELECT 1 FROM login_sessions WHERE hash=? AND expires_at>?',
-                  (g.user['login_hash'], stamp)).fetchone() is None:
+    if db.execute('''SELECT 1 FROM login_sessions s JOIN users u ON u.id=s.user_id
+        WHERE s.hash=? AND u.id=? AND u.active=1 AND s.expires_at>?
+          AND (s.credential_id IS NULL OR EXISTS(
+              SELECT 1 FROM credentials c WHERE c.id=s.credential_id AND c.user_id=u.id AND c.revoked=0))''',
+        (g.user['login_hash'], g.user['id'], stamp)).fetchone() is None:
         raise ApiError('Login session expired or revoked.', 401, 'AUTH_REQUIRED')
     attempt = db.execute('SELECT * FROM attempts WHERE id=?', (attempt_id,)).fetchone()
     if attempt is None or attempt['user_id'] != g.user['id'] or attempt['login_hash'] != g.user['login_hash']:
@@ -390,8 +393,11 @@ def complete(attempt_id):
         boundary = db.execute('SELECT * FROM boundaries WHERE id=?', (attempt['boundary_id'],)).fetchone()
         result = location_outcome(data.get('location'), boundary)
         stamp = now()
-        if db.execute('SELECT 1 FROM login_sessions WHERE hash=? AND expires_at>?',
-                      (g.user['login_hash'], stamp)).fetchone() is None:
+        if db.execute('''SELECT 1 FROM login_sessions s JOIN users u ON u.id=s.user_id
+            WHERE s.hash=? AND u.id=? AND u.active=1 AND s.expires_at>?
+              AND (s.credential_id IS NULL OR EXISTS(
+                  SELECT 1 FROM credentials c WHERE c.id=s.credential_id AND c.user_id=u.id AND c.revoked=0))''',
+            (g.user['login_hash'], g.user['id'], stamp)).fetchone() is None:
             raise ApiError('Login session expired before completion.', 401, 'AUTH_REQUIRED')
         if timing.check_completion(instant(stamp)) != TimingReason.ACCEPTABLE or stamp >= attempt['deadline']:
             # Roll back credential counter as well: verification did not commit in time.
