@@ -10,8 +10,9 @@ The application uses a Flask API, a browser interface and either SQLite or Postg
 | [Checkpoint service](../attendance/v3/attendance.py) | QR redemption, verification attempts, checkpoint completion and attendance calculation |
 | [Academic management](../attendance/v3/academics.py) | Semesters, courses, offerings, rosters, summaries and registers |
 | [Management API](../attendance/v3/management.py) | Accounts, multi-zone boundaries, sessions, enrolment, review, cancellation, archiving and audit viewer |
-| [Bulk & export API](../attendance/v3/bulk_export.py) | Bulk CSV provisioning/enrolment, formula-safe CSV exports and self-service personal-data export |
-| [Protocol & retention helpers](../attendance/v3/adapters.py) | Opt-in OIDC SSO / IMS LTI 1.3 verification seams and configurable retention hooks |
+| [Bulk & export API](../attendance/v3/bulk_export.py) | Bulk CSV provisioning/enrolment, bounded/rate-limited/streamed formula-safe CSV exports and lazy self-service personal-data export |
+| [Audit events registry](../attendance/v3/audit_events.py) | Shared canonical audit action names and category mappings across recording and filtering |
+| [Protocol & retention helpers](../attendance/v3/adapters.py) | Opt-in OIDC SSO / IMS LTI 1.3 verification seams; coordinated opt-in retention lifecycle in [retention.py](../attendance/v3/retention.py) |
 | [Timing helpers](../attendance/checkpoints.py) | Window boundaries, QR expiry and accepted-attempt deadlines |
 | [Geofence calculation](../attendance/geo.py) | Unified circle and GeoJSON polygon distance/uncertainty evaluation for a single sample |
 | [Database layer](../attendance/v3/db.py) | Connections, transactions, read snapshots and schema management |
@@ -28,7 +29,7 @@ Administrators create semesters, catalogue courses and offerings and assign prof
 
 The [course interface](../static/courses.js) provides dashboard navigation and direct links. Course filters and selected sessions are stored in URLs, while records remain in the database. Returning to a URL always rechecks account permissions. Login expiry and checkpoint authentication are unchanged.
 
-Course summaries derive unresolved results using the same timing and review conditions as session attendance. Late is included in present. Incomplete records remain separate from reviewed absence; no official attendance percentage is calculated. Summary queries group a bounded page of offerings. Registers return at most 25 students and 10 class dates per request.
+Course summaries derive unresolved results using the same timing and review conditions as session attendance. Late is included in present. Incomplete records remain separate from reviewed absence; no official attendance percentage is calculated. Summary queries group a bounded page of offerings. Course overviews compute totals over the full authorised dataset and paginate both student rows and class sessions. Registers return at most 25 students and 10 class dates per request; CSV and personal exports enforce bounded limits, dedicated rate/concurrency caps, lazy section loading, and database connection release before chunked streaming.
 
 ## Checkpoint flow
 
@@ -74,7 +75,7 @@ Dashboard reads use consistent read-only snapshots. When a time-driven attendanc
 
 Administrators configure named campus or building boundary zones using either a circle or a GeoJSON polygon, along with an accuracy limit. Offerings and sessions can inherit the default campus zone or select a specific zone. Each accepted attempt keeps the boundary version in effect at acceptance, so an edit cannot change an in-progress result.
 
-For circles (`d + a <= r` inside, `d - a > r` outside) and polygons (inside with edge distance `>= a`, outside with edge distance `> a`), an uncertainty area overlapping the boundary edge requires review. Samples exceeding the accuracy limit are not accepted as confidently inside.
+For circles (`d + a <= r` inside, `d - a > r` outside) and polygons (validated non-self-intersecting bounded rings projected onto a fixed 3D spherical-centroid local tangent plane with spherical envelope rejection before planar edge evaluation; inside with edge distance `>= a`, outside with edge distance `> a`), an uncertainty area overlapping the boundary edge requires review. Samples exceeding the accuracy limit are not accepted as confidently inside.
 
 Raw student coordinates are evaluated transiently. Stored records contain derived location outcomes, not movement history. Passkey storage contains public keys and credential metadata; biometric data and private keys remain outside the application.
 

@@ -7,12 +7,14 @@ import re
 from pathlib import Path
 import sqlite3
 import sys
+import threading
 import time
 from urllib.parse import urlsplit
 
 from flask import Flask, g, jsonify, render_template, request
 from werkzeug.exceptions import HTTPException
 
+from attendance.v3.audit_events import OPERATOR_CREDENTIAL_RECOVERY
 from attendance.v3.auth import auth, create_user, invite_user
 from attendance.v3.attendance import attendance_api
 from attendance.v3.common import ApiError, audit, now, parse_trusted_proxies, prune_ephemeral_rows
@@ -57,6 +59,12 @@ def create_app(test_config=None):
         REDEEM_RATE_LIMIT=int(os.environ.get('ATTENDANCE_REDEEM_RATE_LIMIT', '30')),
         QR_RATE_LIMIT=int(os.environ.get('ATTENDANCE_QR_RATE_LIMIT', '60')),
         REVIEW_RATE_LIMIT=int(os.environ.get('ATTENDANCE_REVIEW_RATE_LIMIT', '30')),
+        EXPORT_RATE_LIMIT=int(os.environ.get('ATTENDANCE_EXPORT_RATE_LIMIT', '15')),
+        EXPORT_MAX_CONCURRENT=int(os.environ.get('ATTENDANCE_EXPORT_MAX_CONCURRENT', '2')),
+        EXPORT_MAX_STUDENTS=int(os.environ.get('ATTENDANCE_EXPORT_MAX_STUDENTS', '500')),
+        EXPORT_MAX_SESSIONS=int(os.environ.get('ATTENDANCE_EXPORT_MAX_SESSIONS', '100')),
+        EXPORT_MAX_CELLS=int(os.environ.get('ATTENDANCE_EXPORT_MAX_CELLS', '25000')),
+        EXPORT_MAX_ROWS=int(os.environ.get('ATTENDANCE_EXPORT_MAX_ROWS', '1000')),
         MAX_CONTENT_LENGTH=32768,
         DATABASE_URL=os.environ.get('ATTENDANCE_DATABASE_URL'),
         ENVIRONMENT=default_env,
@@ -86,6 +94,13 @@ def create_app(test_config=None):
                 'AUTH_RATE_LIMIT', 'ACCOUNT_AUTH_RATE_LIMIT', 'REDEEM_RATE_LIMIT', 'QR_RATE_LIMIT', 'REVIEW_RATE_LIMIT'):
         if app.config[key] <= 0:
             raise ValueError(f'{key} must be positive.')
+    for key in ('EXPORT_RATE_LIMIT', 'EXPORT_MAX_CONCURRENT', 'EXPORT_MAX_STUDENTS',
+                'EXPORT_MAX_SESSIONS', 'EXPORT_MAX_CELLS', 'EXPORT_MAX_ROWS'):
+        val = app.config[key]
+        if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+            raise ValueError(f'{key} must be a positive integer.')
+    app.extensions['export_semaphore'] = threading.BoundedSemaphore(app.config['EXPORT_MAX_CONCURRENT'])
+    app.extensions['_export_semaphore_limit'] = app.config['EXPORT_MAX_CONCURRENT']
     if not 60 <= app.config['INVITATION_TTL_SECONDS'] <= 259200:
         raise ValueError('INVITATION_TTL_SECONDS must be between 60 and 259200.')
     if app.config['AUTO_PRUNE_INTERVAL'] < 0:
@@ -293,13 +308,13 @@ def main():
                     parser.error('Active user reference not found')
                 lock_resource(db, 'user', user['id'])
                 stamp = now()
-                db.execute('UPDATE credentials SET revoked=1 WHERE user_id=?', (user['id'],))
+                db.execute('UPDATE credentials SET revoked=1,revoked_at=COALESCE(revoked_at,?) WHERE user_id=? AND revoked=0', (stamp, user['id']))
                 db.execute('UPDATE login_sessions SET expires_at=CASE WHEN expires_at<? THEN expires_at ELSE ? END WHERE user_id=?',
                            (stamp, stamp, user['id']))
                 db.execute('UPDATE auth_challenges SET used=1 WHERE user_id=?', (user['id'],))
                 db.execute("UPDATE attempts SET status='CANCELLED',outcome='VERIFICATION_FAILED',review_required=1 WHERE user_id=? AND status='OPEN'", (user['id'],))
                 invitation = invite_user(db, user['id'], purpose='recovery', stamp=stamp)
-                audit(db, None, 'OPERATOR_CREDENTIAL_RECOVERY', user['id'], {'reason': args.reason[:300]}, stamp=stamp)
+                audit(db, None, OPERATOR_CREDENTIAL_RECOVERY, user['id'], {'reason': args.reason[:300]}, stamp=stamp)
             print(f'Replacement single-use invitation (15 minutes): {invitation}')
         elif args.command == 'demo':
             if app.config['ENVIRONMENT'] == 'production':

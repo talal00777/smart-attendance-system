@@ -8,6 +8,14 @@ from webauthn.helpers import bytes_to_base64url, base64url_to_bytes
 from webauthn.helpers.structs import (AuthenticatorSelectionCriteria, ResidentKeyRequirement,
                                      UserVerificationRequirement, PublicKeyCredentialDescriptor)
 
+from .audit_events import (
+    ADDITIONAL_DEVICE_INVITED,
+    CREDENTIAL_REVOKED,
+    INVITATION_CREATED,
+    LOGIN_INVALIDATION_ACTIONS,
+    PASSKEY_REGISTERED,
+    USER_CREATED,
+)
 from .common import ApiError, audit, body, client_ip, digest, limited, now, require_user, text, uid
 from .db import read_snapshot, transaction, lock_resource
 
@@ -27,7 +35,7 @@ def invite_user(db, user_id, actor_id=None, ttl=None, purpose='initial', stamp=N
     db.execute('UPDATE invitations SET used_at=? WHERE user_id=? AND used_at IS NULL', (stamp, user_id))
     db.execute('INSERT INTO invitations(hash,user_id,expires_at,used_at,created_at,purpose) VALUES(?,?,?,NULL,?,?)',
                (digest(token), user_id, stamp + ttl, stamp, purpose))
-    audit(db, actor_id, 'INVITATION_CREATED', user_id, {'purpose': purpose, 'ttl_seconds': int(ttl)}, stamp=stamp)
+    audit(db, actor_id, INVITATION_CREATED, user_id, {'purpose': purpose, 'ttl_seconds': int(ttl)}, stamp=stamp)
     return token
 
 
@@ -38,7 +46,7 @@ def create_user(db, reference, name, role, actor_id=None, ttl=None, stamp=None):
     stamp = now() if stamp is None else stamp
     db.execute('INSERT INTO users(id,reference,name,role,created_at) VALUES(?,?,?,?,?)',
                (identifier, reference, name, role, stamp))
-    audit(db, actor_id, 'USER_CREATED', identifier, {'role': role}, stamp=stamp)
+    audit(db, actor_id, USER_CREATED, identifier, {'role': role}, stamp=stamp)
     return identifier, invite_user(db, identifier, actor_id, ttl=ttl, purpose='initial', stamp=stamp)
 
 
@@ -187,7 +195,7 @@ def register_complete():
             raise ApiError('Credential is already registered.', 409, 'CREDENTIAL_EXISTS') from exc
         db.execute('UPDATE auth_challenges SET used=1 WHERE id=?', (challenge['id'],))
         db.execute('UPDATE invitations SET used_at=? WHERE hash=?', (stamp, challenge['invitation_hash']))
-        audit(db, challenge['user_id'], 'PASSKEY_REGISTERED', challenge['user_id'],
+        audit(db, challenge['user_id'], PASSKEY_REGISTERED, challenge['user_id'],
               {'purpose': challenge['purpose'], 'backed_up': bool(verified.credential_backed_up)}, stamp=stamp)
         response = new_login(db, challenge['user_id'], stamp=stamp)
     return response
@@ -226,11 +234,23 @@ def login_complete():
             raise ApiError('Login challenge expired or already used.', 400, 'CHALLENGE_EXPIRED')
         stamp = now()
         user_id = verify_assertion(db, credential, bytes(challenge['challenge']), stamp=stamp)
-        deactivated = db.execute(
-            "SELECT max(created_at) FROM audit WHERE action IN ('STUDENT_DEACTIVATED','USER_DEACTIVATED') AND target=?",
-            (user_id,)).fetchone()[0]
-        if deactivated is not None and challenge['issued_at'] <= deactivated:
-            raise ApiError('Sign-in challenge predates account deactivation. Start a fresh sign-in.', 400, 'CHALLENGE_EXPIRED')
+        action_ph = ','.join('?' for _ in LOGIN_INVALIDATION_ACTIONS)
+        audit_inv = db.execute(
+            f'SELECT max(created_at) FROM audit WHERE target=? AND action IN ({action_ph})',
+            (user_id, *LOGIN_INVALIDATION_ACTIONS),
+        ).fetchone()[0]
+        cred_inv = db.execute(
+            'SELECT max(revoked_at) FROM credentials WHERE user_id=? AND revoked=1',
+            (user_id,),
+        ).fetchone()[0]
+        inv_stamps = [val for val in (audit_inv, cred_inv) if val is not None]
+        latest_invalidation = max(inv_stamps) if inv_stamps else None
+        if latest_invalidation is not None and challenge['issued_at'] <= latest_invalidation:
+            raise ApiError(
+                'Sign-in challenge predates account deactivation or credential revocation. Start a fresh sign-in.',
+                400,
+                'CHALLENGE_EXPIRED',
+            )
         stamp = now()
         if stamp >= challenge['expires_at']:
             raise ApiError('Login deadline expired.', 400, 'CHALLENGE_EXPIRED')
@@ -276,11 +296,64 @@ def revoke_single_credential(user_id, cred_id):
             raise ApiError('Credential not found for this account.', 404, 'NOT_FOUND')
         if cred['revoked']:
             return jsonify({'ok': True, 'unchanged': True})
+        remaining = db.execute(
+            'SELECT count(*) FROM credentials WHERE user_id=? AND revoked=0 AND id!=?',
+            (user_id, cred_id),
+        ).fetchone()[0]
+        if remaining == 0:
+            if user_id == g.user['id']:
+                raise ApiError('You cannot revoke your own last active passkey.', 409, 'SELF_LOCKOUT_BLOCKED')
+            target_user = db.execute('SELECT role,active FROM users WHERE id=?', (user_id,)).fetchone()
+            if target_user is not None and target_user['role'] == 'admin' and target_user['active'] == 1:
+                other_admins = db.execute(
+                    '''SELECT count(DISTINCT u.id) FROM users u
+                       JOIN credentials c ON c.user_id=u.id
+                       WHERE u.role='admin' AND u.active=1 AND u.id!=? AND c.revoked=0''',
+                    (user_id,),
+                ).fetchone()[0]
+                if other_admins < 1:
+                    raise ApiError(
+                        'Cannot revoke the last active passkey of the sole active administrator.',
+                        409,
+                        'LAST_ADMIN_PROTECTED',
+                    )
         stamp = now()
         db.execute('UPDATE credentials SET revoked=1,revoked_at=?,revoked_by=? WHERE id=?',
                    (stamp, g.user['id'], cred_id))
-        audit(db, g.user['id'], 'CREDENTIAL_REVOKED', user_id, {'credential_id': cred_id[:24], 'reason': reason}, stamp=stamp)
-    return jsonify({'ok': True})
+        revoked_sessions = db.execute(
+            'UPDATE login_sessions SET expires_at=? WHERE user_id=? AND expires_at>?',
+            (stamp, user_id, stamp),
+        ).rowcount
+        db.execute('UPDATE auth_challenges SET used=1 WHERE user_id=? AND used=0', (user_id,))
+        cancelled_attempts = db.execute(
+            "UPDATE attempts SET status='CANCELLED',outcome='VERIFICATION_FAILED',review_required=1 WHERE user_id=? AND status='OPEN'",
+            (user_id,),
+        ).rowcount
+        caller_session_revoked = user_id == g.user['id']
+        audit(
+            db,
+            g.user['id'],
+            CREDENTIAL_REVOKED,
+            user_id,
+            {
+                'credential_id': cred_id[:24],
+                'reason': reason,
+                'revoked_sessions': revoked_sessions,
+                'cancelled_attempts': cancelled_attempts,
+            },
+            stamp=stamp,
+        )
+    response = jsonify({
+        'ok': True,
+        'revoked_sessions': revoked_sessions,
+        'cancelled_attempts': cancelled_attempts,
+        'session_revoked': caller_session_revoked,
+    })
+    if caller_session_revoked:
+        secure = current_app.config['ORIGIN'].startswith('https://')
+        response.delete_cookie('attendance_session', secure=secure, samesite='Strict')
+        response.delete_cookie('attendance_csrf', secure=secure, samesite='Strict')
+    return response
 
 
 @auth.post('/users/<user_id>/invite-device')
@@ -296,7 +369,7 @@ def invite_additional_device(user_id):
             raise ApiError('Active user not found.', 404)
         stamp = now()
         token = invite_user(db, user_id, g.user['id'], ttl=ttl, purpose='additional_device', stamp=stamp)
-        audit(db, g.user['id'], 'ADDITIONAL_DEVICE_INVITED', user_id, {'reason': reason}, stamp=stamp)
+        audit(db, g.user['id'], ADDITIONAL_DEVICE_INVITED, user_id, {'reason': reason}, stamp=stamp)
     effective_ttl = int(ttl if ttl is not None else current_app.config.get('INVITATION_TTL_SECONDS', 900))
     return jsonify({'invitation': token, 'purpose': 'additional_device', 'expires_in': effective_ttl})
 

@@ -14,7 +14,7 @@ let noticeTimer = null;
 let managedStudents = [];
 let refreshSequence = 0, refreshRequests = 0, routeGeneration = 0;
 let sessionOffset = 0, studentOffset = 0, studentRequest = 0;
-let auditOffset = 0, auditCategory = 'all', cachedExportData = null, activeExportSection = 'sessions';
+let auditOffset = 0, auditCategory = 'all', cachedExportSections = {}, exportPreviewSequence = 0, activeExportSection = 'sessions';
 let currentRoute = { page: 'dashboard' };
 const reasonDrafts = new Map(), choiceStates = new Map();
 
@@ -122,7 +122,8 @@ function forceSignOut(message = 'Your session ended (signed in elsewhere, expire
   selected = null;
   courseContext = null;
   courseFilter = null;
-  cachedExportData = null;
+  cachedExportSections = {};
+  exportPreviewSequence++;
   $('#workspace').hidden = true;
   if ($('#app-shell')) $('#app-shell').hidden = true;
   if ($('#landing-shell')) $('#landing-shell').hidden = false;
@@ -166,9 +167,13 @@ async function api(path, data, signal) {
       authError.handledAuth = true;
       throw authError;
     }
-    const fallback = response.status >= 500
-      ? `Server temporarily unavailable (HTTP ${response.status}). Check your result or retry; no absence was created.`
-      : `Request failed (HTTP ${response.status}).`;
+    const fallback = response.status === 413
+      ? 'Request exceeds the allowed size limit.'
+      : response.status === 429
+        ? 'Too many requests. Retry shortly.'
+        : response.status >= 500
+          ? `Server temporarily unavailable (HTTP ${response.status}). Check your result or retry; no absence was created.`
+          : `Request failed (HTTP ${response.status}).`;
     const error = new Error(result.message || fallback);
     error.status = response.status;
     error.state = result.state;
@@ -290,7 +295,12 @@ function parseRoute(pathname, search) {
     return {
       page: 'course-overview',
       offeringId: decodeURIComponent(courseOverviewMatch[1]),
-      query: { status: q.get('status') || 'all', q: q.get('q') || '', offset: Number(q.get('offset')) || 0 },
+      query: {
+        status: q.get('status') || 'all',
+        q: q.get('q') || '',
+        offset: Number(q.get('offset')) || 0,
+        session_offset: Number(q.get('session_offset')) || 0,
+      },
     };
   }
   const courseMatch = clean.match(/^\/courses\/([^/]+)$/);
@@ -316,13 +326,121 @@ async function navigate(path, { replace = false } = {}) {
   await renderRoute();
 }
 
+function isCsvExportHref(href) {
+  if (!href || !href.startsWith('/api/v3/')) return false;
+  const url = new URL(href, location.origin);
+  return (
+    url.pathname.endsWith('/register.csv')
+    || url.pathname.endsWith('/attendance.csv')
+    || (url.pathname === '/api/v3/me/export' && url.searchParams.get('format') === 'csv')
+  );
+}
+
+function filenameFromDisposition(header, fallback = 'attendance-export.csv') {
+  if (!header) return fallback;
+  const utf8Match = header.match(/filename\*=UTF-8''([^;\s]+)/i);
+  if (utf8Match) {
+    try { return decodeURIComponent(utf8Match[1]).replace(/[/\\]/g, '_'); } catch { /* fall through */ }
+  }
+  const plainMatch = header.match(/filename="?([^";\r\n]+)"?/i);
+  if (plainMatch && plainMatch[1]) return plainMatch[1].replace(/[/\\]/g, '_');
+  return fallback;
+}
+
+function exportFallbackMessage(status, state, retryAfter) {
+  if (status === 413 || state === 'EXPORT_TOO_LARGE') {
+    return 'Export exceeds the size limit. Request a smaller slice or paginate the export.';
+  }
+  if (status === 429 || state === 'RETRY_LATER') {
+    return retryAfter
+      ? `Export rate limit reached. Retry after ${retryAfter} seconds.`
+      : 'Export rate limit reached. Retry shortly.';
+  }
+  if (status === 503 || state === 'EXPORT_BUSY') {
+    return retryAfter
+      ? `Export service is busy. Retry after ${retryAfter} seconds.`
+      : 'Export service is busy. Retry shortly.';
+  }
+  if (status >= 500) {
+    return `Server temporarily unavailable (HTTP ${status}). Retry shortly.`;
+  }
+  return `Export failed (HTTP ${status}).`;
+}
+
+async function downloadExportCsv(href, trigger = null) {
+  if (trigger?.dataset.downloading === '1') return;
+  const targetUserId = me?.id;
+  if (trigger) {
+    trigger.dataset.downloading = '1';
+    trigger.setAttribute('aria-busy', 'true');
+  }
+  try {
+    const response = await fetch(href, {
+      method: 'GET',
+      credentials: 'same-origin',
+      cache: 'no-store',
+    });
+    if (!response.ok) {
+      let result = {};
+      try {
+        const contentType = response.headers.get('content-type') || '';
+        if (contentType.includes('application/json')) result = await response.json();
+        else {
+          const text = await response.text();
+          try { result = JSON.parse(text); } catch { result = {}; }
+        }
+      } catch { result = {}; }
+      if (response.status === 401 && me !== null) {
+        forceSignOut();
+        const authError = new Error(result.message || 'Session ended.');
+        authError.status = 401;
+        authError.state = result.state;
+        authError.handledAuth = true;
+        throw authError;
+      }
+      const retryAfter = response.headers.get('retry-after');
+      const error = new Error(result.message || exportFallbackMessage(response.status, result.state, retryAfter));
+      error.status = response.status;
+      error.state = result.state;
+      throw error;
+    }
+    const blob = await response.blob();
+    if (!me || me.id !== targetUserId) return;
+    const filename = filenameFromDisposition(response.headers.get('content-disposition'), 'attendance-export.csv');
+    const url = URL.createObjectURL(blob);
+    const tempLink = el('a');
+    tempLink.href = url;
+    tempLink.download = filename;
+    tempLink.hidden = true;
+    document.body.append(tempLink);
+    try {
+      tempLink.click();
+    } finally {
+      tempLink.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+    notice(`Downloaded ${filename}.`);
+  } finally {
+    if (trigger) {
+      delete trigger.dataset.downloading;
+      trigger.removeAttribute('aria-busy');
+    }
+  }
+}
+
 document.addEventListener('click', event => {
   const link = event.target.closest?.('a[href]');
   if (!link || !me) return;
   if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
   if (link.target || link.hasAttribute('download')) return;
   const href = link.getAttribute('href');
-  if (!href || !href.startsWith('/') || href.startsWith('/api/')) return;
+  if (!href || !href.startsWith('/')) return;
+  if (isCsvExportHref(href)) {
+    event.preventDefault();
+    downloadExportCsv(href, link).catch(noticeError);
+    return;
+  }
+  if (href.startsWith('/api/')) return;
   event.preventDefault();
   navigate(href).catch(noticeError);
 });
@@ -1250,25 +1368,32 @@ async function renderStudents() {
     const credBox = el('div');
     credBody.append(renameRow, credBox);
     credPanel.append(credBody);
+    async function loadCredentials() {
+      const { credentials } = await api(`/users/${account.id}/credentials`);
+      credBox.replaceChildren();
+      for (const cred of credentials) {
+        const item = el('div', undefined, 'roster-entry');
+        item.append(el('span', `${cred.label || cred.id.slice(0, 10) + '…'} · ${cred.backed_up ? 'Synced' : 'Device-bound'} · ${cred.revoked ? 'Revoked' : 'Active'}`));
+        if (!cred.revoked) {
+          item.append(action('Revoke key', async () => {
+            if (!await confirmAction(`Revoke this passkey for ${account.reference}? Active sign-in sessions for this account will end and open verification attempts will be cancelled. Other passkeys stay active.`)) return;
+            const res = await api(`/users/${account.id}/credentials/${encodeURIComponent(cred.id)}/revoke`, { reason: 'Administrator individual credential revocation' });
+            if (res && res.session_revoked) {
+              forceSignOut('Passkey revoked. Sign in again with another active passkey.');
+              return;
+            }
+            notice('Passkey revoked. Active sign-in sessions ended and open verification attempts were cancelled.');
+            await loadCredentials();
+          }, 'danger'));
+        }
+        credBox.append(item);
+      }
+      if (!credentials.length) credBox.append(el('p', 'No passkeys registered.'));
+    }
     credPanel.addEventListener('toggle', async () => {
       if (!credPanel.open) return;
       try {
-        const { credentials } = await api(`/users/${account.id}/credentials`);
-        credBox.replaceChildren();
-        for (const cred of credentials) {
-          const item = el('div', undefined, 'roster-entry');
-          item.append(el('span', `${cred.label || cred.id.slice(0, 10) + '…'} · ${cred.backed_up ? 'Synced' : 'Device-bound'} · ${cred.revoked ? 'Revoked' : 'Active'}`));
-          if (!cred.revoked) {
-            item.append(action('Revoke key', async () => {
-              if (!await confirmAction(`Revoke this single passkey for ${account.reference}? Other passkeys stay active.`)) return;
-              await api(`/users/${account.id}/credentials/${encodeURIComponent(cred.id)}/revoke`, { reason: 'Administrator individual credential revocation' });
-              notice('Passkey revoked.');
-              credPanel.open = false;
-            }, 'danger'));
-          }
-          credBox.append(item);
-        }
-        if (!credentials.length) credBox.append(el('p', 'No passkeys registered.'));
+        await loadCredentials();
       } catch (error) { noticeError(error); }
     });
     row.append(credPanel);
@@ -1501,6 +1626,24 @@ async function renderStaffExportsPage(ticket) {
 }
 
 /* All roles: My Passkeys & Categorized Personal Data Export (/account) */
+const EXPORT_SECTION_KEYS = {
+  profile: 'profile',
+  credentials: 'credentials',
+  courses: 'course_enrolments',
+  sessions: 'sessions',
+  attempts: 'attempt_outcomes',
+};
+
+async function loadExportSection(section) {
+  const targetUserId = me?.id;
+  const ticket = ++exportPreviewSequence;
+  const data = await api(`/me/export?section=${encodeURIComponent(section)}`);
+  if (ticket !== exportPreviewSequence || !me || me.id !== targetUserId) return;
+  const key = EXPORT_SECTION_KEYS[section];
+  cachedExportSections[section] = key && key in data ? data[key] : data;
+  renderExportPreview();
+}
+
 $('#export-category-tabs')?.addEventListener('click', event => {
   const btn = event.target.closest('[data-export-section]');
   if (!btn) return;
@@ -1508,18 +1651,32 @@ $('#export-category-tabs')?.addEventListener('click', event => {
   renderExportPreview();
 });
 $('#export-my-data')?.addEventListener('click', async () => {
+  const btn = $('#export-my-data');
+  btn.disabled = true;
+  const targetUserId = me?.id;
   try {
     const data = await api('/me/export');
-    cachedExportData = data;
+    if (!me || me.id !== targetUserId) return;
+    for (const [sec, key] of Object.entries(EXPORT_SECTION_KEYS)) {
+      if (key in data) cachedExportSections[sec] = data[key];
+    }
+    if (currentRoute.page === 'account') renderExportPreview();
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const link = el('a');
     link.href = url;
     link.download = `attendance-data-${me.reference}.json`;
-    link.click();
-    URL.revokeObjectURL(url);
+    link.hidden = true;
+    document.body.append(link);
+    try {
+      link.click();
+    } finally {
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
     notice('Complete personal data archive (JSON) downloaded.');
   } catch (error) { noticeError(error); }
+  finally { btn.disabled = false; }
 });
 
 function renderExportPreview() {
@@ -1529,43 +1686,64 @@ function renderExportPreview() {
   const csvLink = $('#export-section-csv');
   if (csvLink) csvLink.href = `/api/v3/me/export?section=${encodeURIComponent(activeExportSection)}&format=csv`;
   const box = $('#my-export-preview');
+  if (!box) return;
   box.replaceChildren();
-  if (!cachedExportData) return;
 
-  if (activeExportSection === 'profile') {
-    const p = cachedExportData.profile;
-    const kv = el('div', undefined, 'kv-grid');
-    for (const [k, v] of [['Reference', p.reference], ['Name', p.name], ['Role', p.role], ['Status', p.active ? 'Active' : 'Inactive'], ['Created', new Date(p.created_at * 1000).toLocaleString()]]) {
-      const item = el('div', undefined, 'kv-item');
-      item.append(el('span', k, 'kv-label'), el('span', String(v), 'kv-value'));
-      kv.append(item);
+  const section = activeExportSection;
+  if (!Object.prototype.hasOwnProperty.call(cachedExportSections, section)) {
+    const loadBtn = action('Load preview', () => loadExportSection(section), 'quiet');
+    loadBtn.id = 'load-export-preview';
+    const promptActions = el('div', undefined, 'actions');
+    promptActions.append(loadBtn);
+    box.append(el('p', 'Records are loaded on demand.', 'hint'), promptActions);
+    return;
+  }
+
+  const sectionData = cachedExportSections[section];
+  const refreshBtn = action('Refresh preview', () => loadExportSection(section), 'quiet');
+  refreshBtn.id = 'load-export-preview';
+  const previewActions = el('div', undefined, 'actions');
+  previewActions.append(refreshBtn);
+
+  if (section === 'profile') {
+    const p = sectionData;
+    if (p) {
+      const kv = el('div', undefined, 'kv-grid');
+      for (const [k, v] of [['Reference', p.reference], ['Name', p.name], ['Role', p.role], ['Status', p.active ? 'Active' : 'Inactive'], ['Created', new Date(p.created_at * 1000).toLocaleString()]]) {
+        const item = el('div', undefined, 'kv-item');
+        item.append(el('span', k, 'kv-label'), el('span', String(v), 'kv-value'));
+        kv.append(item);
+      }
+      box.append(kv);
+    } else {
+      box.append(el('p', 'No records in this category.'));
     }
-    box.append(kv);
+    box.append(previewActions);
     return;
   }
 
   const table = el('table');
   const head = el('tr');
   let rows = [];
-  if (activeExportSection === 'sessions') {
+  if (section === 'sessions') {
     for (const h of ['Date', 'Class', 'Checkpoints', 'Result', 'Review']) head.append(el('th', h));
-    rows = (cachedExportData.sessions || []).map(s => [
+    rows = (sectionData || []).map(s => [
       s.held_on || '—', s.title, s.attendance.checkpoints.join(' + ') || '—',
       attendanceLabel(s.attendance), s.review_request ? `${s.review_request.reason.replaceAll('_', ' ')} (${s.review_request.open ? 'Open' : 'Resolved'})` : '—',
     ]);
-  } else if (activeExportSection === 'courses') {
+  } else if (section === 'courses') {
     for (const h of ['Semester', 'Course', 'Section', 'Membership']) head.append(el('th', h));
-    rows = (cachedExportData.course_enrolments || []).map(c => [
+    rows = (sectionData || []).map(c => [
       c.semester, `${c.code} · ${c.title}`, c.section, c.active ? 'Enrolled' : 'Withdrawn',
     ]);
-  } else if (activeExportSection === 'attempts') {
+  } else if (section === 'attempts') {
     for (const h of ['Stage', 'Accepted', 'Status', 'Outcome', 'Geofence']) head.append(el('th', h));
-    rows = (cachedExportData.attempt_outcomes || []).map(a => [
+    rows = (sectionData || []).map(a => [
       a.stage, new Date(a.accepted_at * 1000).toLocaleString(), a.status, a.outcome || '—', a.geofence_result || '—',
     ]);
-  } else if (activeExportSection === 'credentials') {
+  } else if (section === 'credentials') {
     for (const h of ['Label', 'Type', 'Status', 'Created', 'Last used']) head.append(el('th', h));
-    rows = (cachedExportData.credentials || []).map(c => [
+    rows = (sectionData || []).map(c => [
       c.label || `Passkey ${c.id.slice(0, 8)}…`, c.backed_up ? 'Synced' : 'Device-bound',
       c.revoked ? 'Revoked' : 'Active', new Date(c.created_at * 1000).toLocaleString(),
       c.last_used_at ? new Date(c.last_used_at * 1000).toLocaleString() : 'Never',
@@ -1581,12 +1759,15 @@ function renderExportPreview() {
   wrap.append(table);
   box.append(wrap);
   if (!rows.length) box.append(el('p', 'No records in this category.'));
+  box.append(previewActions);
 }
 
 async function loadAccountPage(section = 'sessions') {
   activeExportSection = ['sessions', 'courses', 'attempts', 'credentials', 'profile'].includes(section) ? section : 'sessions';
-  const [credRes, exportRes] = await Promise.all([api('/me/credentials'), api('/me/export')]);
-  cachedExportData = exportRes;
+  const targetUserId = me?.id;
+  const ticket = routeGeneration;
+  const credRes = await api('/me/credentials');
+  if (ticket !== routeGeneration || !me || me.id !== targetUserId) return;
   const credBox = $('#my-credentials-list');
   credBox.replaceChildren();
   if (credRes.credentials.length) {
@@ -2194,6 +2375,8 @@ bind('#session-form', async form => {
 
 /* Boot & Background Polling */
 async function boot() {
+  cachedExportSections = {};
+  exportPreviewSequence++;
   try { me = await api('/me'); }
   catch (error) {
     if (error.status !== 401) noticeError(error);

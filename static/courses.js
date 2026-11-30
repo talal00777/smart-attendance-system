@@ -198,7 +198,7 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
     const headerCard = el('article', undefined, 'card card-stack');
     const overviewMeta = [
       `Classes: ${o.summary.sessions}`,
-      ...(user.role !== 'student' && o.active_students !== undefined ? [`Active students: ${o.active_students}`] : []),
+      ...(user.role !== 'student' && o.active_students !== undefined && o.active_students !== null ? [`Active students: ${o.active_students}`] : []),
     ].join(' · ');
     headerCard.append(
       el('span', `${o.semester_label} · Section ${o.section}`, 'step'),
@@ -591,7 +591,11 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
   function overviewUrl(offeringId, params) {
     const q = new URLSearchParams();
     for (const [k, v] of Object.entries(params)) {
-      if (v !== null && v !== undefined && v !== '' && !(k === 'status' && v === 'all') && !(k === 'offset' && Number(v) === 0)) {
+      if (
+        v !== null && v !== undefined && v !== ''
+        && !(k === 'status' && v === 'all')
+        && !((k === 'offset' || k === 'session_offset') && Number(v) === 0)
+      ) {
         q.set(k, String(v));
       }
     }
@@ -606,8 +610,11 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
       status: query.status || 'all',
       q: query.q || '',
       offset: Number(query.offset) || 0,
+      session_offset: Number(query.session_offset) || 0,
     };
-    const data = await api(`/offerings/${encodeURIComponent(offeringId)}/overview?limit=25&offset=${state.offset}&status=${encodeURIComponent(state.status)}&q=${encodeURIComponent(state.q)}`);
+    const data = await api(
+      `/offerings/${encodeURIComponent(offeringId)}/overview?limit=25&offset=${state.offset}&session_limit=50&session_offset=${state.session_offset}&status=${encodeURIComponent(state.status)}&q=${encodeURIComponent(state.q)}`,
+    );
     if (ticket !== generation) return;
 
     const o = data.offering;
@@ -627,7 +634,9 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
     const kpiGrid = el('div', undefined, 'overview-kpis');
     const kpiDefs = [
       { label: 'Classes held', value: totals.sessions_held, status: null },
-      ...(data.scope === 'staff' ? [{ label: 'Active students', value: totals.active_students, status: null }] : []),
+      ...(data.scope === 'staff' && totals.active_students !== undefined && totals.active_students !== null
+        ? [{ label: 'Active students', value: totals.active_students, status: null }]
+        : []),
       { label: 'Present (on time)', value: totals.present_on_time, status: 'on_time' },
       { label: 'Present (late)', value: totals.present_late, status: 'late' },
       { label: 'Reviewed absent', value: totals.absent, status: 'absent' },
@@ -642,7 +651,12 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
         box.type = 'button';
         box.addEventListener('click', () => {
           const next = state.status === def.status ? 'all' : def.status;
-          navigate(overviewUrl(offeringId, { ...state, status: next, offset: 0 })).catch(noticeError);
+          navigate(overviewUrl(offeringId, {
+            ...state,
+            status: next,
+            offset: 0,
+            ...(data.scope === 'student' ? { session_offset: 0 } : {}),
+          })).catch(noticeError);
         });
       }
       box.append(el('span', def.label, 'kpi-label'), el('span', String(def.value), 'kpi-value'));
@@ -683,7 +697,7 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
           pill.append(el('span', undefined, `legend-dot ${s.key}`), `${s.label}: ${totals[s.field]}`);
           pill.addEventListener('click', () => {
             const next = state.status === s.key ? 'all' : s.key;
-            navigate(overviewUrl(offeringId, { ...state, status: next, offset: 0 })).catch(noticeError);
+            navigate(overviewUrl(offeringId, { ...state, status: next, offset: 0, session_offset: 0 })).catch(noticeError);
           });
           legend.append(pill);
         }
@@ -699,25 +713,16 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
       for (const [val, lbl] of [['all', 'All'], ['on_time', 'On time'], ['late', 'Late'], ['pending', 'Pending review'], ['absent', 'Reviewed absent'], ['incomplete', 'Incomplete']]) {
         const chip = el('button', lbl, `filter-chip${state.status === val ? ' active' : ''}`);
         chip.type = 'button';
-        chip.addEventListener('click', () => navigate(overviewUrl(offeringId, { ...state, status: val, offset: 0 })).catch(noticeError));
+        chip.addEventListener('click', () => navigate(overviewUrl(offeringId, { ...state, status: val, offset: 0, session_offset: 0 })).catch(noticeError));
         chips.append(chip);
       }
       listCard.append(chips);
-      const filtered = data.sessions.filter(s => {
-        if (state.status === 'all') return true;
-        if (state.status === 'on_time') return s.state === 'PRESENT' && s.timing !== 'LATE';
-        if (state.status === 'late') return s.state === 'PRESENT' && s.timing === 'LATE';
-        if (state.status === 'absent') return s.state === 'ABSENT';
-        if (state.status === 'pending') return s.state === 'PENDING_REVIEW' || s.open_review;
-        if (state.status === 'incomplete') return !s.state;
-        return true;
-      });
-      if (filtered.length) {
+      if (data.sessions.length) {
         const table = el('table');
         const head = el('tr');
         for (const h of ['Date', 'Class', 'Checkpoints', 'Status', '']) head.append(el('th', h));
         table.append(head);
-        for (const s of filtered) {
+        for (const s of data.sessions) {
           const tr = el('tr');
           const statusLabel = s.state
             ? `${s.state.replaceAll('_', ' ')}${s.timing ? ' · ' + s.timing.replaceAll('_', ' ') : ''}`
@@ -741,6 +746,9 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
       } else {
         listCard.append(el('p', 'No sessions match this filter.'));
       }
+      if (data.sessions_page) {
+        listCard.append(pageControls(data.sessions_page, next => navigate(overviewUrl(offeringId, { ...state, session_offset: next })), 'sessions'));
+      }
       root.append(listCard);
       return;
     }
@@ -748,6 +756,12 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
     // Staff interactive session breakdown chart
     const chartCard = el('article', undefined, 'card card-stack');
     chartCard.append(el('h2', 'Attendance by class session'));
+    if (data.sessions_page && (data.sessions_page.offset > 0 || data.sessions_page.has_more)) {
+      const rangeText = data.sessions.length
+        ? `Showing classes ${data.sessions_page.offset + 1}–${data.sessions_page.offset + data.sessions.length} of ${totals.sessions_held}`
+        : `Showing 0 classes of ${totals.sessions_held}`;
+      chartCard.append(el('p', rangeText, 'session-meta'));
+    }
     let sessionScope = 'all';
     let focusSeries = seriesMeta.some(s => s.key === state.status) ? state.status : 'all';
     let selectedSessionId = data.sessions.length ? data.sessions[data.sessions.length - 1].id : null;
@@ -886,6 +900,9 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
     }
 
     renderChart();
+    if (data.sessions_page) {
+      chartCard.append(pageControls(data.sessions_page, next => navigate(overviewUrl(offeringId, { ...state, session_offset: next })), 'sessions'));
+    }
     root.append(chartCard);
 
     // Staff paginated student breakdown table
