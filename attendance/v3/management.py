@@ -4,6 +4,28 @@ from flask import Blueprint, current_app, g, jsonify, request
 
 from attendance.geo import validate_polygon
 from .attendance import assess_attendance_batch, derive
+from .audit_events import (
+    ACTION_TO_CATEGORY,
+    ATTENDANCE_REVIEWED,
+    AUDIT_CATEGORIES,
+    BOUNDARY_VERSION_CREATED,
+    CREDENTIAL_RECOVERY,
+    REVIEW_REQUESTED,
+    SESSION_ARCHIVED,
+    SESSION_CANCELLED,
+    SESSION_CREATED,
+    SESSION_RESTORED,
+    SESSION_UPDATED,
+    STUDENT_DEACTIVATED,
+    STUDENT_ENROLLED,
+    STUDENT_REACTIVATED,
+    USER_DEACTIVATED,
+    USER_REACTIVATED,
+    USER_UPDATED,
+    WINDOW_CANCELLED,
+    WINDOW_CLOSED,
+    WINDOW_OPENED,
+)
 from .auth import create_user, invite_user
 from .academics import offering_access, session_course_open, structure_lock, iso_date, valid_zone_key
 from .common import ApiError, audit, body, limited, now, number, require_user, session_access, text, uid, page_request, page_info
@@ -49,7 +71,7 @@ def edit_user(user_id):
             raise ApiError('Account not found.', 404, 'NOT_FOUND')
         stamp = now()
         db.execute('UPDATE users SET name=? WHERE id=?', (name, user_id))
-        audit(db, g.user['id'], 'USER_UPDATED', user_id,
+        audit(db, g.user['id'], USER_UPDATED, user_id,
               {'previous_name': old['name'], 'name': name}, stamp=stamp)
     return jsonify({'ok': True})
 
@@ -82,9 +104,9 @@ def account_status(user_id):
             db.execute('UPDATE auth_challenges SET used=1 WHERE user_id=?', (user_id,))
             db.execute("UPDATE attempts SET status='CANCELLED',outcome='VERIFICATION_FAILED',review_required=1 WHERE user_id=? AND status='OPEN'", (user_id,))
         if user['role'] == 'student':
-            action = 'STUDENT_REACTIVATED' if active else 'STUDENT_DEACTIVATED'
+            action = STUDENT_REACTIVATED if active else STUDENT_DEACTIVATED
         else:
-            action = 'USER_REACTIVATED' if active else 'USER_DEACTIVATED'
+            action = USER_REACTIVATED if active else USER_DEACTIVATED
         audit(db, g.user['id'], action, user_id,
               {'role': user['role'], 'reason': reason, 'previous_active': bool(user['active']), 'active': active}, stamp=stamp)
     return jsonify({'ok': True, 'active': active})
@@ -120,7 +142,7 @@ def recover(user_id):
         db.execute('UPDATE auth_challenges SET used=1 WHERE user_id=?', (user_id,))
         db.execute("UPDATE attempts SET status='CANCELLED',outcome='VERIFICATION_FAILED',review_required=1 WHERE user_id=? AND status='OPEN'", (user_id,))
         token = invite_user(db, user_id, g.user['id'], ttl=ttl, purpose='recovery', stamp=stamp)
-        audit(db, g.user['id'], 'CREDENTIAL_RECOVERY', user_id, {'reason': reason}, stamp=stamp)
+        audit(db, g.user['id'], CREDENTIAL_RECOVERY, user_id, {'reason': reason}, stamp=stamp)
     effective_ttl = int(ttl if ttl is not None else current_app.config.get('INVITATION_TTL_SECONDS', 900))
     return jsonify({'invitation': token, 'expires_in': effective_ttl})
 
@@ -193,7 +215,7 @@ def set_boundary():
         db.execute('''INSERT INTO boundaries(id,label,latitude,longitude,radius_m,accuracy_limit_m,created_by,created_at,zone_key,shape,polygon_json,active)
             VALUES(?,?,?,?,?,?,?,?,?,?,?,1)''',
             (identifier, label, lat, lon, radius, accuracy_limit, g.user['id'], stamp, zone_key, shape, polygon_json))
-        audit(db, g.user['id'], 'BOUNDARY_VERSION_CREATED', identifier,
+        audit(db, g.user['id'], BOUNDARY_VERSION_CREATED, identifier,
               {'zone_key': zone_key, 'shape': shape}, stamp=stamp)
     return jsonify({'id': identifier, 'zone_key': zone_key, 'shape': shape,
                     'message': 'Boundary saved. Previously accepted attempts retain their boundary version.'}), 201
@@ -335,7 +357,7 @@ def add_session():
         if offering_id:
             db.execute('''INSERT INTO enrolments(session_id,user_id) SELECT ?,ce.user_id FROM course_enrolments ce
                 JOIN users u ON u.id=ce.user_id WHERE ce.offering_id=? AND ce.active=1 AND u.active=1''', (identifier, offering_id))
-        audit(db, g.user['id'], 'SESSION_CREATED', identifier, {'offering_id': offering_id, 'boundary_zone': zone}, stamp=stamp)
+        audit(db, g.user['id'], SESSION_CREATED, identifier, {'offering_id': offering_id, 'boundary_zone': zone}, stamp=stamp)
     return jsonify({'id': identifier}), 201
 
 
@@ -371,7 +393,7 @@ def edit_session(session_id):
         stamp = now()
         db.execute('UPDATE class_sessions SET title=?,held_on=?,boundary_zone=? WHERE id=?',
                    (final_title, final_date, final_zone, session_id))
-        audit(db, g.user['id'], 'SESSION_UPDATED', session_id,
+        audit(db, g.user['id'], SESSION_UPDATED, session_id,
               {'title': final_title, 'held_on': final_date, 'boundary_zone': final_zone}, stamp=stamp)
     return jsonify({'ok': True})
 
@@ -388,7 +410,7 @@ def cancel_session(session_id):
         db.execute('UPDATE class_sessions SET cancelled=1 WHERE id=?', (session_id,))
         db.execute('UPDATE windows SET closed_at=COALESCE(closed_at,?),cancelled=1 WHERE session_id=?', (stamp, session_id))
         db.execute("UPDATE attempts SET status='CANCELLED',outcome='VERIFICATION_FAILED',review_required=1 WHERE session_id=? AND status='OPEN'", (session_id,))
-        audit(db, g.user['id'], 'SESSION_CANCELLED', session_id, {'reason': reason}, stamp=stamp)
+        audit(db, g.user['id'], SESSION_CANCELLED, session_id, {'reason': reason}, stamp=stamp)
     return jsonify({'ok': True})
 
 
@@ -411,7 +433,7 @@ def enrol(session_id):
             raise ApiError('Restore the archived session before adding enrolments.', 409, 'SESSION_ARCHIVED')
         db.execute('INSERT INTO enrolments(session_id,user_id) VALUES(?,?) ON CONFLICT(session_id,user_id) DO NOTHING',
                    (session_id, student['id']))
-        audit(db, g.user['id'], 'STUDENT_ENROLLED', session_id, {'student_id': student['id']})
+        audit(db, g.user['id'], STUDENT_ENROLLED, session_id, {'student_id': student['id']})
     return jsonify({'ok': True})
 
 
@@ -440,7 +462,7 @@ def open_window(session_id):
                    (stamp, session_id, stage))
         db.execute('INSERT INTO windows(id,session_id,stage,opens_at,closes_at,closed_at,cancelled,created_at) VALUES(?,?,?,?,?,NULL,0,?)',
                    (identifier, session_id, stage, opens_at, opens_at + duration, stamp))
-        audit(db, g.user['id'], 'WINDOW_OPENED', identifier,
+        audit(db, g.user['id'], WINDOW_OPENED, identifier,
               {'stage': stage, 'opens_at': opens_at, 'duration_seconds': duration}, stamp=stamp)
     return jsonify({'id': identifier}), 201
 
@@ -466,7 +488,7 @@ def archive_session(session_id):
             # if the system clock moves backwards. No accepted deadline changes.
             db.execute('UPDATE windows SET closed_at=COALESCE(closed_at,?) WHERE session_id=?', (stamp, session_id))
         db.execute('UPDATE class_sessions SET archived_at=? WHERE id=?', (stamp if archived else None, session_id))
-        audit(db, g.user['id'], 'SESSION_ARCHIVED' if archived else 'SESSION_RESTORED', session_id, stamp=stamp)
+        audit(db, g.user['id'], SESSION_ARCHIVED if archived else SESSION_RESTORED, session_id, stamp=stamp)
     return jsonify({'ok': True, 'archived': archived})
 
 
@@ -487,7 +509,7 @@ def close_window(window_id):
                    (stamp, int(cancel), window_id))
         if cancel:
             db.execute("UPDATE attempts SET status='CANCELLED',outcome='VERIFICATION_FAILED',review_required=1 WHERE window_id=? AND status='OPEN'", (window_id,))
-        audit(db, g.user['id'], 'WINDOW_CANCELLED' if cancel else 'WINDOW_CLOSED', window_id, stamp=stamp)
+        audit(db, g.user['id'], WINDOW_CANCELLED if cancel else WINDOW_CLOSED, window_id, stamp=stamp)
     return jsonify({'ok': True})
 
 
@@ -546,7 +568,7 @@ def request_review(session_id):
         db.execute('''INSERT INTO review_requests(user_id,session_id,reason,open,created_at) VALUES(?,?,?,1,?)
             ON CONFLICT(user_id,session_id) DO UPDATE SET reason=excluded.reason,open=1,created_at=excluded.created_at''',
             (g.user['id'], session_id, reason, stamp))
-        audit(db, g.user['id'], 'REVIEW_REQUESTED', session_id, {'reason': reason}, stamp=stamp)
+        audit(db, g.user['id'], REVIEW_REQUESTED, session_id, {'reason': reason}, stamp=stamp)
         result = derive(db, g.user['id'], session_id, stamp=stamp)
     return jsonify({'attendance': result, 'message': 'Review requested. Confirmed records remain protected.'})
 
@@ -589,39 +611,12 @@ def resolve_review(session_id):
             locked=1,updated_at=excluded.updated_at''',
             (student, session_id, state, timing, stamp))
         db.execute('UPDATE review_requests SET open=0 WHERE user_id=? AND session_id=?', (student, session_id))
-        audit(db, g.user['id'], 'ATTENDANCE_REVIEWED', session_id,
+        audit(db, g.user['id'], ATTENDANCE_REVIEWED, session_id,
               {'student_id': student, 'reason': reason, 'previous': previous, 'new': {'state': state, 'timing': timing}}, stamp=stamp)
     return jsonify({'ok': True})
 
 
-AUDIT_CATEGORIES = {
-    'auth': (
-        'INVITATION_CREATED', 'PASSKEY_REGISTERED', 'CREDENTIAL_REVOKED',
-        'ADDITIONAL_DEVICE_INVITED', 'CREDENTIAL_RECOVERY', 'OPERATOR_CREDENTIAL_RECOVERY',
-    ),
-    'attendance': (
-        'CHECKPOINT_VERIFIED', 'IN_PERSON_VERIFIED', 'REVIEW_REQUESTED', 'ATTENDANCE_REVIEWED',
-    ),
-    'courses': (
-        'SEMESTER_CREATED', 'SEMESTER_UPDATED', 'SEMESTER_ARCHIVED', 'SEMESTER_RESTORED',
-        'COURSE_CREATED', 'COURSE_UPDATED', 'COURSE_ARCHIVED', 'COURSE_RESTORED',
-        'OFFERING_CREATED', 'OFFERING_UPDATED', 'OFFERING_ARCHIVED', 'OFFERING_RESTORED',
-        'OFFERING_INSTRUCTOR_ADDED', 'OFFERING_INSTRUCTOR_REMOVED', 'OFFERING_PROFESSOR_CHANGED',
-        'COURSE_ENROLLED', 'COURSE_WITHDRAWN', 'COURSE_BULK_ENROLLED',
-    ),
-    'sessions': (
-        'SESSION_CREATED', 'SESSION_UPDATED', 'SESSION_CANCELLED', 'SESSION_ARCHIVED',
-        'SESSION_RESTORED', 'SESSION_COURSE_ASSIGNED', 'STUDENT_ENROLLED',
-        'WINDOW_OPENED', 'WINDOW_CLOSED', 'WINDOW_CANCELLED',
-    ),
-    'boundaries': ('BOUNDARY_VERSION_CREATED',),
-    'accounts': (
-        'USER_CREATED', 'USER_UPDATED', 'USERS_BULK_PROVISIONED',
-        'STUDENT_DEACTIVATED', 'STUDENT_REACTIVATED', 'USER_DEACTIVATED', 'USER_REACTIVATED',
-    ),
-    'exports': ('PERSONAL_DATA_EXPORTED', 'RETENTION_APPLIED'),
-}
-_ACTION_TO_CATEGORY = {action: cat for cat, actions in AUDIT_CATEGORIES.items() for action in actions}
+_ACTION_TO_CATEGORY = ACTION_TO_CATEGORY
 
 
 @management.get('/audit')

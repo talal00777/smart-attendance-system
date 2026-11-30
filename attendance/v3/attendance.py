@@ -12,12 +12,20 @@ from webauthn import options_to_json
 from attendance.checkpoints import (AcceptedAttemptTiming, CheckpointStage, CheckpointWindow,
                                    QrValidity, TimingReason, check_redemption_timing)
 from attendance.geo import evaluate_geofence, evaluate_polygon_geofence
+from .audit_events import CHECKPOINT_VERIFIED, IN_PERSON_VERIFIED
 from .auth import auth_options, verify_assertion
 from .academics import session_course_open
 from .common import ApiError, audit, body, digest, limited, now, require_user, session_access, text, uid
 from .db import transaction, dialect_sql
 
 attendance_api = Blueprint('v3_attendance', __name__, url_prefix='/api/v3')
+
+_BATCH_CHUNK_SIZE = 400
+
+
+def _chunks(items, size):
+    for index in range(0, len(items), size):
+        yield items[index:index + size]
 
 
 def instant(stamp):
@@ -85,40 +93,78 @@ def assess_attendance_batch(db, pairs, stamp=None):
     if not pairs:
         return {}
     stamp = now() if stamp is None else stamp
-    user_ids = sorted({uid for uid, _ in pairs})
-    session_ids = sorted({sid for _, sid in pairs})
-    u_ph = ','.join('?' for _ in user_ids)
-    s_ph = ','.join('?' for _ in session_ids)
-    old_map = {(r['user_id'], r['session_id']): r for r in db.execute(
-        f'SELECT * FROM attendance WHERE user_id IN ({u_ph}) AND session_id IN ({s_ph})', (*user_ids, *session_ids))}
+    unique_pairs = list(dict.fromkeys(pairs))
+    user_ids = sorted({uid for uid, _ in unique_pairs})
+    session_ids = sorted({sid for _, sid in unique_pairs})
+    old_map = {}
     stage_map = defaultdict(set)
-    for r in db.execute(f'SELECT user_id,session_id,stage FROM checkpoints WHERE user_id IN ({u_ph}) AND session_id IN ({s_ph})', (*user_ids, *session_ids)):
-        stage_map[(r['user_id'], r['session_id'])].add(r['stage'])
     in_person_map = defaultdict(set)
-    for r in db.execute(f'SELECT user_id,session_id,stage FROM in_person_verifications WHERE user_id IN ({u_ph}) AND session_id IN ({s_ph})', (*user_ids, *session_ids)):
-        in_person_map[(r['user_id'], r['session_id'])].add(r['stage'])
-    open_reviews = {(r['user_id'], r['session_id']) for r in db.execute(
-        f'SELECT user_id,session_id FROM review_requests WHERE open=1 AND user_id IN ({u_ph}) AND session_id IN ({s_ph})', (*user_ids, *session_ids))}
+    open_reviews = set()
     failed_stages = defaultdict(list)
     expired_pairs = set()
-    for r in db.execute(f'''SELECT user_id,session_id,stage,MAX(CASE WHEN status='OPEN' AND deadline<=? THEN 1 ELSE 0 END) AS expired
-        FROM attempts WHERE user_id IN ({u_ph}) AND session_id IN ({s_ph}) AND (review_required=1 OR (status='OPEN' AND deadline<=?))
-        GROUP BY user_id,session_id,stage''', (stamp, *user_ids, *session_ids, stamp)):
-        pair = (r['user_id'], r['session_id'])
-        failed_stages[pair].append(r['stage'])
-        if r['expired']:
-            expired_pairs.add(pair)
-    cancelled_map = {r['id']: bool(r['cancelled']) for r in db.execute(
-        f'SELECT id,cancelled FROM class_sessions WHERE id IN ({s_ph})', session_ids)}
-    open_start_sessions = {r['session_id'] for r in db.execute(
-        f"SELECT DISTINCT session_id FROM windows WHERE session_id IN ({s_ph}) AND stage='START' AND cancelled=0 AND closed_at IS NULL AND closes_at>?",
-        (*session_ids, stamp))}
-    open_start_attempts = {(r['user_id'], r['session_id']) for r in db.execute(
-        f'''SELECT DISTINCT a.user_id,a.session_id FROM attempts a JOIN windows w ON w.id=a.window_id
-        WHERE a.user_id IN ({u_ph}) AND a.session_id IN ({s_ph}) AND a.stage='START' AND a.status='OPEN' AND a.deadline>? AND w.cancelled=0''',
-        (*user_ids, *session_ids, stamp))}
+    cancelled_map = {}
+    open_start_sessions = set()
+    open_start_attempts = set()
+
+    for s_chunk in _chunks(session_ids, _BATCH_CHUNK_SIZE):
+        s_ph = ','.join('?' for _ in s_chunk)
+        for r in db.execute(f'SELECT id,cancelled FROM class_sessions WHERE id IN ({s_ph})', s_chunk):
+            cancelled_map[r['id']] = bool(r['cancelled'])
+        for r in db.execute(
+            f"SELECT DISTINCT session_id FROM windows WHERE session_id IN ({s_ph}) AND stage='START' AND cancelled=0 AND closed_at IS NULL AND closes_at>?",
+            (*s_chunk, stamp),
+        ):
+            open_start_sessions.add(r['session_id'])
+
+    sessions_by_user = defaultdict(set)
+    for uid_val, sid_val in unique_pairs:
+        sessions_by_user[uid_val].add(sid_val)
+
+    for u_chunk in _chunks(user_ids, _BATCH_CHUNK_SIZE):
+        u_ph = ','.join('?' for _ in u_chunk)
+        relevant_sessions = sorted({sid for u in u_chunk for sid in sessions_by_user[u]})
+        for s_chunk in _chunks(relevant_sessions, _BATCH_CHUNK_SIZE):
+            s_ph = ','.join('?' for _ in s_chunk)
+            us_args = (*u_chunk, *s_chunk)
+            for r in db.execute(
+                f'SELECT * FROM attendance WHERE user_id IN ({u_ph}) AND session_id IN ({s_ph})',
+                us_args,
+            ):
+                old_map[(r['user_id'], r['session_id'])] = r
+            for r in db.execute(
+                f'SELECT user_id,session_id,stage FROM checkpoints WHERE user_id IN ({u_ph}) AND session_id IN ({s_ph})',
+                us_args,
+            ):
+                stage_map[(r['user_id'], r['session_id'])].add(r['stage'])
+            for r in db.execute(
+                f'SELECT user_id,session_id,stage FROM in_person_verifications WHERE user_id IN ({u_ph}) AND session_id IN ({s_ph})',
+                us_args,
+            ):
+                in_person_map[(r['user_id'], r['session_id'])].add(r['stage'])
+            for r in db.execute(
+                f'SELECT user_id,session_id FROM review_requests WHERE open=1 AND user_id IN ({u_ph}) AND session_id IN ({s_ph})',
+                us_args,
+            ):
+                open_reviews.add((r['user_id'], r['session_id']))
+            for r in db.execute(
+                f'''SELECT user_id,session_id,stage,MAX(CASE WHEN status='OPEN' AND deadline<=? THEN 1 ELSE 0 END) AS expired
+                    FROM attempts WHERE user_id IN ({u_ph}) AND session_id IN ({s_ph}) AND (review_required=1 OR (status='OPEN' AND deadline<=?))
+                    GROUP BY user_id,session_id,stage''',
+                (stamp, *u_chunk, *s_chunk, stamp),
+            ):
+                pair = (r['user_id'], r['session_id'])
+                failed_stages[pair].append(r['stage'])
+                if r['expired']:
+                    expired_pairs.add(pair)
+            for r in db.execute(
+                f'''SELECT DISTINCT a.user_id,a.session_id FROM attempts a JOIN windows w ON w.id=a.window_id
+                    WHERE a.user_id IN ({u_ph}) AND a.session_id IN ({s_ph}) AND a.stage='START' AND a.status='OPEN' AND a.deadline>? AND w.cancelled=0''',
+                (*u_chunk, *s_chunk, stamp),
+            ):
+                open_start_attempts.add((r['user_id'], r['session_id']))
+
     results = {}
-    for pair in pairs:
+    for pair in unique_pairs:
         uid_val, sid_val = pair
         results[pair] = _evaluate_attendance_state(
             old_map.get(pair), stage_map[pair], in_person_map[pair], pair in open_reviews, failed_stages[pair],
@@ -362,7 +408,7 @@ def complete(attempt_id):
         db.execute("UPDATE attempts SET status='SUCCEEDED',outcome='VERIFIED',geofence_result='INSIDE',completed_at=? WHERE id=?",
                    (stamp, attempt_id))
         if inserted.rowcount:
-            audit(db, g.user['id'], 'CHECKPOINT_VERIFIED', attempt['session_id'], {'stage': attempt['stage']}, stamp=stamp)
+            audit(db, g.user['id'], CHECKPOINT_VERIFIED, attempt['session_id'], {'stage': attempt['stage']}, stamp=stamp)
         attendance_result = derive(db, g.user['id'], attempt['session_id'], stamp=stamp)
     return jsonify({'ok': True, 'attendance': attendance_result})
 
@@ -413,7 +459,7 @@ def verify_in_person(session_id):
                 VALUES(?,?,?,?,?,?) ON CONFLICT(user_id,session_id,stage)
                 DO UPDATE SET reason=excluded.reason,verified_by=excluded.verified_by,created_at=excluded.created_at''',
                 (student_id, session_id, item, reason, g.user['id'], stamp))
-        audit(db, g.user['id'], 'IN_PERSON_VERIFIED', session_id,
+        audit(db, g.user['id'], IN_PERSON_VERIFIED, session_id,
               {'student_id': student_id, 'stages': stages, 'reason': reason, 'note': note}, stamp=stamp)
         result = derive(db, student_id, session_id, stamp=stamp)
     return jsonify({'ok': True, 'attendance': result})
