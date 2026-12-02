@@ -1,6 +1,6 @@
 PRAGMA foreign_keys = ON;
-CREATE TABLE IF NOT EXISTS v3_metadata (version INTEGER PRIMARY KEY CHECK(version=4));
-INSERT OR IGNORE INTO v3_metadata VALUES (4);
+CREATE TABLE IF NOT EXISTS v3_metadata (version INTEGER PRIMARY KEY CHECK(version=5));
+INSERT OR IGNORE INTO v3_metadata VALUES (5);
 CREATE TABLE IF NOT EXISTS users (
  id TEXT PRIMARY KEY, reference TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
  role TEXT NOT NULL CHECK(role IN ('student','professor','admin')),
@@ -21,7 +21,8 @@ CREATE TABLE IF NOT EXISTS credentials (
 );
 CREATE TABLE IF NOT EXISTS login_sessions (
  hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id),
- csrf_hash TEXT NOT NULL, expires_at REAL NOT NULL, created_at REAL NOT NULL
+ csrf_hash TEXT NOT NULL, expires_at REAL NOT NULL, created_at REAL NOT NULL,
+ credential_id TEXT REFERENCES credentials(id)
 );
 CREATE TABLE IF NOT EXISTS auth_challenges (
  id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('registration','login')),
@@ -140,3 +141,4 @@ CREATE INDEX IF NOT EXISTS review_session_open ON review_requests(session_id,ope
 CREATE INDEX IF NOT EXISTS qr_expires ON qr_tokens(expires_at);
 CREATE INDEX IF NOT EXISTS challenge_expires ON auth_challenges(expires_at);
 CREATE INDEX IF NOT EXISTS rate_started ON rate_limits(started_at);
+CREATE INDEX IF NOT EXISTS login_credential ON login_sessions(user_id,credential_id,expires_at);

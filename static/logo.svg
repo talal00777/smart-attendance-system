@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Smart Attendance">
+  <!-- Architectural crest outer silhouette (Antique Gold with crisp Forest border) -->
+  <path d="M32 2.5 C40.5 6.4 49 9.2 56.5 10.6 C57.4 10.8 58 11.6 58 12.5 V29.2 C58 45.4 47.4 56 32.8 61.2 C32.3 61.4 31.7 61.4 31.2 61.2 C16.6 56 6 45.4 6 29.2 V12.5 C6 11.6 6.6 10.8 7.5 10.6 C15 9.2 23.5 6.4 32 2.5 Z"
+        fill="#E5CD82" stroke="#15370D" stroke-width="2.2" stroke-linejoin="round"/>
+  <!-- Recessed Deep Forest inner crest field -->
+  <path d="M32 7.8 C39.3 11 46.5 13.4 52.8 14.7 V29.2 C52.8 42.4 44.2 51.2 32 55.8 C19.8 51.2 11.2 42.4 11.2 29.2 V14.7 C17.5 13.4 24.7 11 32 7.8 Z"
+        fill="#15370D"/>
+  <!-- Fine Botanical Sage concentric architectural inlay -->
+  <path d="M32 10.4 C38.5 13.2 45 15.3 50.3 16.5 V29.2 C50.3 40.9 42.7 48.7 32 52.9 C21.3 48.7 13.7 40.9 13.7 29.2 V16.5 C19 15.3 25.5 13.2 32 10.4 Z"
+        fill="none" stroke="#728E6D" stroke-width="1.15" opacity="0.65"/>
+  <!-- Precision QR finder eye (upper-left quadrant, flush with data matrix band) -->
+  <rect x="19.6" y="18.7" width="9.2" height="9.2" rx="1.2" fill="none" stroke="#E5CD82" stroke-width="2.2"/>
+  <rect x="22.3" y="21.4" width="3.8" height="3.8" rx="0.5" fill="#E5CD82"/>
+  <!-- Aligned QR data matrix modules (upper-right L-cluster) -->
+  <rect x="33.2" y="17.6" width="4.7" height="4.7" rx="0.85" fill="#728E6D"/>
+  <rect x="40.4" y="17.6" width="4.7" height="4.7" rx="0.85" fill="#E5CD82"/>
+  <rect x="33.2" y="24.3" width="4.7" height="4.7" rx="0.85" fill="#728E6D"/>
+  <!-- Sculpted architectural checkmark emerging cleanly into the open fourth matrix cell -->
+  <path d="M18.0 39.0 L21.2 35.8 L28.1 42.7 L43.5 26.0 L46.9 29.2 L29.4 48.1 Q28.25 49.3 27.1 48.2 Z"
+        fill="#FFF2B4"/>
+</svg>

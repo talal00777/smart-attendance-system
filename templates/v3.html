@@ -3,89 +3,123 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Smart Attendance · Classroom</title>
+  <link rel="icon" type="image/svg+xml" href="{{ url_for('static', filename='logo.svg') }}">
   <link rel="stylesheet" href="{{ url_for('static', filename='v3.css') }}">
   <script type="module" src="{{ url_for('static', filename='v3.js') }}"></script>
 </head>
 <body>
-<header class="topbar">
-  <a id="brand-link" class="brand" href="/"><span class="brand-mark" aria-hidden="true">S</span><span class="brand-name">Smart Attendance</span></a>
-  {% if not is_production %}<span class="prototype">LOCAL PROTOTYPE</span>{% endif %}
-  <a id="nav-home" class="nav-home" href="/" hidden>Dashboard</a>
-  <div class="topbar-right">
-    <div id="identity"></div>
-    <button id="logout" class="quiet" hidden>Sign out</button>
-  </div>
-</header>
-<main>
-  <section id="intro-hero" class="intro">
-    <p class="eyebrow">A CLEAR RECORD, A FAIR PROCESS</p>
-    <h1>Your classroom.<br>Your presence.</h1>
-    <p>Two checkpoints. One registered passkey. Location checked only when you verify attendance.</p>
-  </section>
-  <div id="notice" class="notice" hidden></div>
-  <dialog id="confirm-dialog" class="confirm-dialog" aria-labelledby="confirm-title">
-    <form method="dialog" class="confirm-box">
-      <h3 id="confirm-title">Confirm action</h3>
-      <p id="confirm-message"></p>
-      <div class="actions">
-        <button id="confirm-cancel" value="cancel" class="quiet" type="submit">Cancel</button>
-        <button id="confirm-ok" value="ok" type="submit">Confirm</button>
-      </div>
-    </form>
-  </dialog>
+<div id="notice" class="notice" hidden></div>
+<dialog id="confirm-dialog" class="confirm-dialog" aria-labelledby="confirm-title">
+  <form method="dialog" class="confirm-box">
+    <h3 id="confirm-title">Confirm action</h3>
+    <p id="confirm-message"></p>
+    <div class="actions">
+      <button id="confirm-cancel" value="cancel" class="quiet" type="submit">Cancel</button>
+      <button id="confirm-ok" value="ok" type="submit">Confirm</button>
+    </div>
+  </form>
+</dialog>
 
-  <section id="auth-panel" class="grid two">
-    {% if trial_signup %}
-    <article class="card">
-      <span class="step">01 / REGISTRATION</span>
-      <h2>Student registration</h2>
-      <p>Register with your name, Neptun code, and passkey.</p>
-      <form id="trial-register-form">
-        <label>Full name<input name="name" id="trial-name" required maxlength="120" autocomplete="name"></label>
-        <label>Neptun code<input name="reference" id="trial-reference" required maxlength="30" autocomplete="off"></label>
-        <details><summary>Optional device label</summary><div class="details-body"><label>Device label<input name="label" id="trial-device-label" maxlength="80"></label></div></details>
-        <button>Register with passkey</button>
-      </form>
-      <div id="trial-passkey-retry" class="actions" hidden>
-        <button id="continue-trial-passkey" type="button">Continue passkey setup</button>
-      </div>
-      <details>
-        <summary>Register with an invitation code</summary>
-        <div class="details-body">
-          <form id="register-form">
-            <label>Enrolment invitation<input name="invitation" id="invitation" type="password" required autocomplete="off"></label>
-            <label>Device label (optional)<input name="label" id="device-label" maxlength="80"></label>
-            <button class="quiet">Register with invitation</button>
-          </form>
+<div id="landing-shell" class="landing-shell">
+  <div class="landing-frame">
+  <section id="intro-hero" class="landing-brand">
+    <a class="brand brand-lg" href="/"><img class="brand-mark" src="{{ url_for('static', filename='logo.svg') }}" alt="" aria-hidden="true"><span class="brand-name">Smart Attendance</span></a>
+    <div class="landing-copy">
+      <p class="landing-kicker">ATTENDANCE PORTAL</p>
+      <h1>Your classroom.<br>Your presence.</h1>
+      <p class="landing-lead">Class session attendance and records for students and instructors.</p>
+    </div>
+    <ul class="landing-pillars">
+      <li>
+        <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM18 18h3v3h-3zM14 20h2"/></svg>
+        <span>In-class QR check-in for scheduled sessions</span>
+      </li>
+      <li>
+        <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l7 3v5c0 5-3.2 8.7-7 10-3.8-1.3-7-5-7-10V6l7-3z"/><path d="M9.5 12.2l1.8 1.8 3.5-3.8"/></svg>
+        <span>Secure sign-in with your registered device</span>
+      </li>
+      <li>
+        <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h16"/><rect x="6" y="12" width="3" height="8"/><rect x="11" y="8" width="3" height="12"/><rect x="16" y="4" width="3" height="16"/></svg>
+        <span>Attendance record analysis</span>
+      </li>
+    </ul>
+  </section>
+
+  <section id="auth-panel" class="landing-forms">
+    <div class="auth-stack">
+      {% if trial_signup %}
+      <article class="auth-block">
+        <span class="block-tag">New student</span>
+        <h2>Student registration</h2>
+        <p>Register with your name, Neptun code, and passkey.</p>
+        <form id="trial-register-form">
+          <label>Full name<input name="name" id="trial-name" required maxlength="120" autocomplete="name"></label>
+          <label>Neptun code<input name="reference" id="trial-reference" required maxlength="30" autocomplete="off"></label>
+          <details><summary>Optional device label</summary><div class="details-body"><label>Device label<input name="label" id="trial-device-label" maxlength="80"></label></div></details>
+          <button>Register with passkey</button>
+        </form>
+        <div id="trial-passkey-retry" class="actions" hidden>
+          <button id="continue-trial-passkey" type="button">Continue passkey setup</button>
         </div>
-      </details>
-    </article>
-    <article class="card">
-      <span class="step">02 / ALREADY REGISTERED?</span>
-      <h2>Sign in with a passkey</h2>
-      <p>Use the credential registered to your university account. Your device may offer fingerprint, face or PIN verification.</p>
-      <button id="login">Sign in</button>
-    </article>
-    {% else %}
-    <article class="card">
-      <span class="step">01 / WELCOME BACK</span>
-      <h2>Sign in with a passkey</h2>
-      <p>Use the credential registered to your university account. Your device may offer fingerprint, face or PIN verification.</p>
-      <button id="login">Sign in</button>
-    </article>
-    <article class="card">
-      <span class="step">FIRST TIME HERE?</span>
-      <h2>Register your device</h2>
-      <p>Use the single-use invitation supplied by your authorised operator after your identity check.</p>
-      <form id="register-form">
-        <label>Enrolment invitation<input name="invitation" id="invitation" type="password" required autocomplete="off"></label>
-        <details><summary>Optional device label</summary><div class="details-body"><label>Device label<input name="label" id="device-label" maxlength="80" placeholder="e.g. Android phone or classroom laptop"></label></div></details>
-        <button>Register passkey</button>
-      </form>
-    </article>
-    {% endif %}
+        <details>
+          <summary>Register with an invitation code</summary>
+          <div class="details-body">
+            <form id="register-form">
+              <label>Enrolment invitation<input name="invitation" id="invitation" type="password" required autocomplete="off"></label>
+              <label>Device label (optional)<input name="label" id="device-label" maxlength="80"></label>
+              <button class="quiet">Register with invitation</button>
+            </form>
+          </div>
+        </details>
+      </article>
+      <article class="auth-block">
+        <span class="block-tag">Registered account</span>
+        <h2>Sign in with a passkey</h2>
+        <p>Use the credential registered to your university account.</p>
+        <button id="login">Sign in</button>
+      </article>
+      {% else %}
+      <article class="auth-block">
+        <span class="block-tag">Registered account</span>
+        <h2>Sign in with a passkey</h2>
+        <p>Use the credential registered to your university account.</p>
+        <button id="login">Sign in</button>
+      </article>
+      <article class="auth-block">
+        <span class="block-tag">New device</span>
+        <h2>Register your device</h2>
+        <p>Enter the single-use enrolment invitation supplied by your administrator.</p>
+        <form id="register-form">
+          <label>Enrolment invitation<input name="invitation" id="invitation" type="password" required autocomplete="off"></label>
+          <details><summary>Optional device label</summary><div class="details-body"><label>Device label<input name="label" id="device-label" maxlength="80" placeholder="e.g. Android phone or classroom laptop"></label></div></details>
+          <button>Register passkey</button>
+        </form>
+      </article>
+      {% endif %}
+    </div>
   </section>
+  </div>
+</div>
 
+<div id="app-shell" class="app-shell" hidden>
+  <aside id="app-sidebar" class="sidebar" aria-label="Primary navigation">
+    <div class="sidebar-head">
+      <a id="brand-link" class="brand" href="/"><img class="brand-mark" src="{{ url_for('static', filename='logo.svg') }}" alt="" aria-hidden="true"><span class="brand-name">Smart Attendance</span></a>
+      <button id="sidebar-toggle" class="sidebar-toggle" type="button" aria-expanded="false" aria-controls="sidebar-role-links">Menu</button>
+    </div>
+    <nav id="sidebar-nav" class="sidebar-nav" aria-label="Workspace sections">
+      <a id="nav-home" class="rail-link" href="/">
+        <svg class="ui-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10.5L12 3l9 7.5"/><path d="M5.5 9.5V20h13V9.5"/></svg>
+        <span>Dashboard</span>
+      </a>
+      <div id="sidebar-role-links" class="rail-group"></div>
+    </nav>
+    <div class="sidebar-footer">
+      <div id="identity"></div>
+      <button id="logout" class="rail-signout" type="button">Sign out</button>
+    </div>
+  </aside>
+  <main class="workspace-main">
   <section id="workspace" hidden>
     <nav id="breadcrumb" class="breadcrumb" aria-label="Breadcrumb" hidden></nav>
     <div class="section-title">
@@ -132,13 +166,16 @@
       <article id="student-session-summary" class="card"></article>
       <div id="student-tools" class="card">
         <h2>Verify attendance for this session</h2>
-        <p id="student-verify-context">Scan the current classroom QR displayed by your professor. Once accepted, complete device and location verification in under one minute.</p>
+        <p id="student-verify-context">Live camera scan for this class session.</p>
+        <div id="student-verify-banner" class="verify-banner" hidden></div>
         <div class="actions">
           <button id="camera" type="button">Open camera</button>
           <button id="stop-camera" class="quiet" type="button" hidden>Stop camera</button>
-          <label class="file-button">Scan QR image<input id="qr-file" type="file" accept="image/*"></label>
         </div>
-        <video id="camera-view" muted playsinline hidden></video>
+        <div id="camera-stage" class="camera-stage" hidden>
+          <video id="camera-view" muted playsinline></video>
+          <div class="camera-frame" aria-hidden="true"></div>
+        </div>
         <p id="attempt-status" aria-live="polite"></p>
         <div class="actions">
           <button id="continue-verify" type="button" hidden>Continue passkey verification</button>
@@ -146,14 +183,6 @@
           <button id="retry-submit" type="button" hidden>Retry verification submission</button>
           <button id="retry-result" class="quiet" type="button" hidden>Check submitted result</button>
         </div>
-        <details>
-          <summary>Use a decoded QR payload</summary>
-          <form id="payload-form">
-            <label>Current QR payload<input id="qr-payload" name="qr" autocomplete="off" required placeholder="SAT3:…"></label>
-            <button>Verify checkpoint</button>
-          </form>
-          <p class="hint">The same server expiry, session match, passkey and location checks apply.</p>
-        </details>
       </div>
       <article id="student-session-review" class="card"></article>
     </section>
@@ -326,11 +355,7 @@
       </article>
     </section>
   </section>
-
-  <footer>
-    <strong>Your privacy.</strong> Location is checked only during verification. Biometric templates are never stored. Technical problems can be reviewed and do not automatically mark you absent.
-    {% if not is_production %}<p>Use test accounts during development. Institutional use requires a records-retention policy.</p>{% endif %}
-  </footer>
-</main>
+  </main>
+</div>
 </body>
 </html>

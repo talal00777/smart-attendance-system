@@ -14,7 +14,7 @@ let noticeTimer = null;
 let managedStudents = [];
 let refreshSequence = 0, refreshRequests = 0, routeGeneration = 0;
 let sessionOffset = 0, studentOffset = 0, studentRequest = 0;
-let auditOffset = 0, auditCategory = 'all', cachedExportData = null, activeExportSection = 'sessions';
+let auditOffset = 0, auditCategory = 'all', cachedExportSections = {}, exportPreviewSequence = 0, activeExportSection = 'sessions';
 let currentRoute = { page: 'dashboard' };
 const reasonDrafts = new Map(), choiceStates = new Map();
 
@@ -56,7 +56,7 @@ function field(label, input) {
   return node;
 }
 function pageControls(page, change, label) {
-  const controls = el('div', undefined, 'actions');
+  const controls = el('div', undefined, 'actions pagination');
   if (!page) return controls;
   const previous = action(`Previous ${label}`, () => change(Math.max(0, page.offset - page.limit)), 'quiet');
   const next = action(`Next ${label}`, () => change(page.next_offset), 'quiet');
@@ -122,10 +122,13 @@ function forceSignOut(message = 'Your session ended (signed in elsewhere, expire
   selected = null;
   courseContext = null;
   courseFilter = null;
-  cachedExportData = null;
+  cachedExportSections = {};
+  exportPreviewSequence++;
   $('#workspace').hidden = true;
-  $('#logout').hidden = true;
-  $('#nav-home').hidden = true;
+  if ($('#app-shell')) $('#app-shell').hidden = true;
+  if ($('#landing-shell')) $('#landing-shell').hidden = false;
+  if ($('#sidebar-role-links')) $('#sidebar-role-links').replaceChildren();
+  $('#app-sidebar')?.classList.remove('nav-open');
   $('#breadcrumb').hidden = true;
   $('#identity').textContent = '';
   $('#intro-hero').hidden = false;
@@ -164,9 +167,13 @@ async function api(path, data, signal) {
       authError.handledAuth = true;
       throw authError;
     }
-    const fallback = response.status >= 500
-      ? `Server temporarily unavailable (HTTP ${response.status}). Check your result or retry; no absence was created.`
-      : `Request failed (HTTP ${response.status}).`;
+    const fallback = response.status === 413
+      ? 'Request exceeds the allowed size limit.'
+      : response.status === 429
+        ? 'Too many requests. Retry shortly.'
+        : response.status >= 500
+          ? `Server temporarily unavailable (HTTP ${response.status}). Check your result or retry; no absence was created.`
+          : `Request failed (HTTP ${response.status}).`;
     const error = new Error(result.message || fallback);
     error.status = response.status;
     error.state = result.state;
@@ -336,6 +343,19 @@ function parseRoute(pathname, search) {
       query: { semester: q.get('semester') || '', scope: q.get('scope') || 'active', q: q.get('q') || '', offset: Number(q.get('offset')) || 0 },
     };
   }
+  const courseOverviewMatch = clean.match(/^\/courses\/([^/]+)\/overview$/);
+  if (courseOverviewMatch) {
+    return {
+      page: 'course-overview',
+      offeringId: decodeURIComponent(courseOverviewMatch[1]),
+      query: {
+        status: q.get('status') || 'all',
+        q: q.get('q') || '',
+        offset: Number(q.get('offset')) || 0,
+        session_offset: Number(q.get('session_offset')) || 0,
+      },
+    };
+  }
   const courseMatch = clean.match(/^\/courses\/([^/]+)$/);
   if (courseMatch) return { page: 'course', offeringId: decodeURIComponent(courseMatch[1]), tab: q.get('tab') || 'classes' };
   if (clean === '/sessions') return { page: 'sessions' };
@@ -359,13 +379,121 @@ async function navigate(path, { replace = false } = {}) {
   await renderRoute();
 }
 
+function isCsvExportHref(href) {
+  if (!href || !href.startsWith('/api/v3/')) return false;
+  const url = new URL(href, location.origin);
+  return (
+    url.pathname.endsWith('/register.csv')
+    || url.pathname.endsWith('/attendance.csv')
+    || (url.pathname === '/api/v3/me/export' && url.searchParams.get('format') === 'csv')
+  );
+}
+
+function filenameFromDisposition(header, fallback = 'attendance-export.csv') {
+  if (!header) return fallback;
+  const utf8Match = header.match(/filename\*=UTF-8''([^;\s]+)/i);
+  if (utf8Match) {
+    try { return decodeURIComponent(utf8Match[1]).replace(/[/\\]/g, '_'); } catch { /* fall through */ }
+  }
+  const plainMatch = header.match(/filename="?([^";\r\n]+)"?/i);
+  if (plainMatch && plainMatch[1]) return plainMatch[1].replace(/[/\\]/g, '_');
+  return fallback;
+}
+
+function exportFallbackMessage(status, state, retryAfter) {
+  if (status === 413 || state === 'EXPORT_TOO_LARGE') {
+    return 'Export exceeds the size limit. Request a smaller slice or paginate the export.';
+  }
+  if (status === 429 || state === 'RETRY_LATER') {
+    return retryAfter
+      ? `Export rate limit reached. Retry after ${retryAfter} seconds.`
+      : 'Export rate limit reached. Retry shortly.';
+  }
+  if (status === 503 || state === 'EXPORT_BUSY') {
+    return retryAfter
+      ? `Export service is busy. Retry after ${retryAfter} seconds.`
+      : 'Export service is busy. Retry shortly.';
+  }
+  if (status >= 500) {
+    return `Server temporarily unavailable (HTTP ${status}). Retry shortly.`;
+  }
+  return `Export failed (HTTP ${status}).`;
+}
+
+async function downloadExportCsv(href, trigger = null) {
+  if (trigger?.dataset.downloading === '1') return;
+  const targetUserId = me?.id;
+  if (trigger) {
+    trigger.dataset.downloading = '1';
+    trigger.setAttribute('aria-busy', 'true');
+  }
+  try {
+    const response = await fetch(href, {
+      method: 'GET',
+      credentials: 'same-origin',
+      cache: 'no-store',
+    });
+    if (!response.ok) {
+      let result = {};
+      try {
+        const contentType = response.headers.get('content-type') || '';
+        if (contentType.includes('application/json')) result = await response.json();
+        else {
+          const text = await response.text();
+          try { result = JSON.parse(text); } catch { result = {}; }
+        }
+      } catch { result = {}; }
+      if (response.status === 401 && me !== null) {
+        forceSignOut();
+        const authError = new Error(result.message || 'Session ended.');
+        authError.status = 401;
+        authError.state = result.state;
+        authError.handledAuth = true;
+        throw authError;
+      }
+      const retryAfter = response.headers.get('retry-after');
+      const error = new Error(result.message || exportFallbackMessage(response.status, result.state, retryAfter));
+      error.status = response.status;
+      error.state = result.state;
+      throw error;
+    }
+    const blob = await response.blob();
+    if (!me || me.id !== targetUserId) return;
+    const filename = filenameFromDisposition(response.headers.get('content-disposition'), 'attendance-export.csv');
+    const url = URL.createObjectURL(blob);
+    const tempLink = el('a');
+    tempLink.href = url;
+    tempLink.download = filename;
+    tempLink.hidden = true;
+    document.body.append(tempLink);
+    try {
+      tempLink.click();
+    } finally {
+      tempLink.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+    notice(`Downloaded ${filename}.`);
+  } finally {
+    if (trigger) {
+      delete trigger.dataset.downloading;
+      trigger.removeAttribute('aria-busy');
+    }
+  }
+}
+
 document.addEventListener('click', event => {
   const link = event.target.closest?.('a[href]');
   if (!link || !me) return;
   if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
   if (link.target || link.hasAttribute('download')) return;
   const href = link.getAttribute('href');
-  if (!href || !href.startsWith('/') || href.startsWith('/api/')) return;
+  if (!href || !href.startsWith('/')) return;
+  if (isCsvExportHref(href)) {
+    event.preventDefault();
+    downloadExportCsv(href, link).catch(noticeError);
+    return;
+  }
+  if (href.startsWith('/api/')) return;
   event.preventDefault();
   navigate(href).catch(noticeError);
 });
@@ -391,11 +519,88 @@ function setBreadcrumb(items) {
   bar.hidden = false;
 }
 
+const ICON_PATHS = {
+  book: ['M4 5.5A2.5 2.5 0 016.5 3H20v17H6.5A2.5 2.5 0 004 22V5.5z', 'M4 18.5A2.5 2.5 0 016.5 16H20'],
+  calendar: ['M4 6h16v14H4z', 'M8 3v4', 'M16 3v4', 'M4 10h16'],
+  download: ['M12 4v11', 'M7.5 11.5L12 16l4.5-4.5', 'M5 19h14'],
+  key: ['M8 14a4 4 0 100-8 4 4 0 000 8z', 'M11.5 10H21v3', 'M17 10v3'],
+  layers: ['M12 3l9 4.5-9 4.5-9-4.5L12 3z', 'M3 12l9 4.5 9-4.5', 'M3 16.5L12 21l9-4.5'],
+  map: ['M12 21s-6-5.2-6-10a6 6 0 1112 0c0 4.8-6 10-6 10z', 'M12 13a2 2 0 100-4 2 2 0 000 4z'],
+  users: ['M16 19v-1.5a3.5 3.5 0 00-3.5-3.5h-5A3.5 3.5 0 004 17.5V19', 'M10 10a3.5 3.5 0 100-7 3.5 3.5 0 000 7z', 'M20 19v-1.5a3 3 0 00-2.2-2.9', 'M16 3.4a3.2 3.2 0 010 6.2'],
+  shield: ['M12 3l7 3v5c0 5-3.2 8.7-7 10-3.8-1.3-7-5-7-10V6l7-3z', 'M9.5 12.2l1.8 1.8 3.5-3.8'],
+  history: ['M4 12a8 8 0 108-8c-2.8 0-5.2 1.4-6.6 3.5', 'M4 4v4h4', 'M12 8v4l2.8 1.8'],
+};
+
+function uiIcon(name) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('class', 'ui-icon');
+  for (const d of (ICON_PATHS[name] || [])) {
+    const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    p.setAttribute('d', d);
+    svg.append(p);
+  }
+  return svg;
+}
+
+function buildSidebar() {
+  const host = $('#sidebar-role-links');
+  if (!host || !me) return;
+  host.replaceChildren();
+  let items = [];
+  if (me.role === 'student') {
+    items = [
+      { href: '/courses', label: 'Courses', icon: 'book', match: p => p === 'courses' || p === 'course' || p === 'course-overview' || p === 'session' },
+      { href: '/account', label: 'My account', icon: 'key', match: p => p === 'account' },
+    ];
+  } else if (me.role === 'professor') {
+    items = [
+      { href: '/courses', label: 'Teaching', icon: 'book', match: p => p === 'courses' || p === 'course' || p === 'course-overview' || p === 'session' },
+      { href: '/exports', label: 'Reports & CSV', icon: 'download', match: p => p === 'exports' },
+      { href: '/account', label: 'My account', icon: 'key', match: p => p === 'account' },
+    ];
+  } else {
+    items = [
+      { href: '/courses', label: 'Courses', icon: 'book', match: p => p === 'courses' || p === 'course' || p === 'course-overview' || p === 'session' },
+      { href: '/admin/academics', label: 'Academic setup', icon: 'layers', match: p => p === 'admin-academics' },
+      { href: '/admin/boundaries', label: 'Campus boundaries', icon: 'map', match: p => p === 'admin-boundaries' },
+      { href: '/admin/accounts', label: 'Accounts & access', icon: 'users', match: p => p === 'admin-accounts' },
+      { href: '/admin/audit', label: 'Audit log', icon: 'shield', match: p => p === 'admin-audit' },
+      { href: '/sessions', label: 'Unlinked sessions', icon: 'history', match: p => p === 'sessions' },
+      { href: '/exports', label: 'Reports & CSV', icon: 'download', match: p => p === 'exports' },
+      { href: '/account', label: 'My account', icon: 'key', match: p => p === 'account' },
+    ];
+  }
+  for (const item of items) {
+    const a = el('a', undefined, 'rail-link');
+    a.href = item.href;
+    a.dataset.railHref = item.href;
+    a._match = item.match;
+    a.append(uiIcon(item.icon), el('span', item.label));
+    host.append(a);
+  }
+}
+
+function updateSidebarActive() {
+  const isHome = currentRoute.page === 'dashboard';
+  $('#nav-home')?.classList.toggle('active', isHome);
+  for (const link of document.querySelectorAll('#sidebar-role-links .rail-link')) {
+    link.classList.toggle('active', Boolean(link._match?.(currentRoute.page)));
+  }
+  $('#app-sidebar')?.classList.remove('nav-open');
+  if ($('#sidebar-toggle')) $('#sidebar-toggle').setAttribute('aria-expanded', 'false');
+}
+
+$('#sidebar-toggle')?.addEventListener('click', () => {
+  const open = $('#app-sidebar').classList.toggle('nav-open');
+  $('#sidebar-toggle').setAttribute('aria-expanded', String(open));
+});
+
 function setHeader(eyebrow, title, breadcrumbs = null) {
   $('#workspace-eyebrow').textContent = eyebrow;
   $('#workspace-title').textContent = title;
-  const isHome = currentRoute.page === 'dashboard';
-  $('#nav-home').classList.toggle('active', isHome);
+  updateSidebarActive();
   setBreadcrumb(breadcrumbs);
 }
 
@@ -413,10 +618,12 @@ function hideAllViews() {
   $('#session-pagination')?.remove();
 }
 
-function makeDashTile(eyebrow, title, description, buttons) {
+function makeDashTile(iconName, category, title, description, buttons) {
   const card = el('article', undefined, 'dash-card');
   const top = el('div');
-  top.append(el('span', eyebrow, 'step'), el('h3', title), el('p', description));
+  const head = el('div', undefined, 'dash-card-head');
+  head.append(uiIcon(iconName), el('span', category, 'block-tag'));
+  top.append(head, el('h3', title), el('p', description));
   const actions = el('div', undefined, 'actions');
   for (const btn of buttons) {
     const a = el('a', btn.label, `button-link${btn.quiet ? ' quiet' : ''}`);
@@ -432,33 +639,41 @@ async function renderDashboard(ticket) {
   container.replaceChildren();
   const grid = el('div', undefined, 'dash-grid');
   if (me.role === 'student') {
-    setHeader('STUDENT DASHBOARD', `Welcome, ${me.name}`);
+    setHeader('STUDENT WORKSPACE', `Welcome, ${me.name}`);
     grid.append(
-      makeDashTile('01 / COURSES & ATTENDANCE', 'My courses', 'Open an enrolled course and select its class session to scan classroom QR codes, view attendance, and request review.', [
+      makeDashTile('book', 'Courses', 'My courses', 'Open an enrolled course and its class session to verify attendance, view history, or request review.', [
         { label: 'Open my courses', href: '/courses' },
       ]),
-      makeDashTile('02 / PRIVACY & KEYS', 'My passkeys & data', 'Inspect your registered passkeys and download categorized CSV or JSON attendance exports.', [
+      makeDashTile('key', 'Security & Data', 'My passkeys & data', 'Inspect your registered passkeys and download categorized CSV or JSON attendance exports.', [
         { label: 'Passkeys & data export', href: '/account', quiet: true },
       ]),
     );
     container.append(grid);
     container.hidden = false;
-    // Surface any live open course session directly so students can jump straight to that specific session.
     try {
       const data = await api('/sessions?scope=active&limit=25&offset=0');
       if (ticket !== routeGeneration) return;
       const live = (data.sessions || []).filter(s => !s.cancelled && s.windows.some(w => w.open));
       if (live.length) {
-        const liveCard = el('article', undefined, 'card');
-        liveCard.append(el('span', 'LIVE RIGHT NOW', 'step'), el('h3', 'Open attendance checkpoints'));
+        const liveCard = el('article', undefined, 'card live-card');
+        liveCard.append(el('span', 'LIVE NOW', 'block-tag'), el('h3', 'Open attendance checkpoints'));
         for (const s of live) {
-          const openStages = s.windows.filter(w => w.open).map(w => w.stage).join(' / ');
+          const openWindows = s.windows.filter(w => w.open);
+          const doneStages = s.attendance?.checkpoints || [];
+          const unverifiedOpen = openWindows.filter(w => !doneStages.includes(w.stage));
+          const verifiedOpen = openWindows.filter(w => doneStages.includes(w.stage));
           const row = el('div', undefined, 'roster-entry');
+          const left = el('div', undefined, 'roster-row-meta');
           const prefix = s.course ? `${s.course.code} (${s.course.section}) · ` : '';
-          row.append(el('span', `${prefix}${s.held_on ? s.held_on + ' · ' : ''}${s.title} — ${openStages} open`));
-          const link = el('a', 'Open session & verify', 'button-link');
+          left.append(el('span', `${prefix}${s.held_on ? s.held_on + ' · ' : ''}${s.title}`));
+          if (unverifiedOpen.length) {
+            left.append(el('span', `${unverifiedOpen.map(w => w.stage).join(' / ')} open · Scan now`, 'badge pending'));
+          } else if (verifiedOpen.length) {
+            left.append(el('span', `${verifiedOpen.map(w => w.stage).join(' / ')} verified`, 'badge'));
+          }
+          const link = el('a', unverifiedOpen.length ? 'Open session & verify' : 'View session', unverifiedOpen.length ? 'button-link' : 'button-link quiet');
           link.href = `/sessions/${encodeURIComponent(s.id)}`;
-          row.append(link);
+          row.append(left, link);
           liveCard.append(row);
         }
         container.prepend(liveCard);
@@ -466,37 +681,37 @@ async function renderDashboard(ticket) {
     } catch { /* Non-fatal dashboard live check */ }
     return;
   } else if (me.role === 'professor') {
-    setHeader('PROFESSOR DASHBOARD', `Welcome, ${me.name}`);
+    setHeader('FACULTY WORKSPACE', `Welcome, ${me.name}`);
     grid.append(
-      makeDashTile('01 / COURSES & CHECKPOINTS', 'My teaching', 'Select a course to create class sessions, open START/END checkpoints, display projector QR codes, and manage rosters.', [
+      makeDashTile('book', 'Teaching', 'My teaching', 'Select a course to create class sessions, open START/END checkpoints, display projector QR codes, and manage rosters.', [
         { label: 'Open my teaching', href: '/courses' },
       ]),
-      makeDashTile('02 / REPORTS', 'Reports & CSV exports', 'Download formula-safe attendance sheets by course register or class session.', [
+      makeDashTile('download', 'Reports', 'Reports & CSV exports', 'Download formula-safe attendance sheets by course register or class session.', [
         { label: 'Open exports', href: '/exports', quiet: true },
       ]),
-      makeDashTile('03 / ACCOUNT', 'My passkeys & data', 'Inspect your enrolled passkeys and personal data export.', [
+      makeDashTile('key', 'Account', 'My passkeys & data', 'Inspect your enrolled passkeys and personal data export.', [
         { label: 'Passkeys & data', href: '/account', quiet: true },
       ]),
     );
   } else {
-    setHeader('ADMINISTRATOR DASHBOARD', `Welcome, ${me.name}`);
+    setHeader('ADMINISTRATION', `Welcome, ${me.name}`);
     grid.append(
-      makeDashTile('01 / COURSES', 'Courses & offerings', 'Browse all semester offerings, course rosters, teaching teams, and registers.', [
+      makeDashTile('book', 'Courses', 'Courses & offerings', 'Browse semester offerings, course rosters, teaching teams, and registers.', [
         { label: 'Open courses', href: '/courses' },
       ]),
-      makeDashTile('02 / ACADEMICS', 'Academic setup', 'Create, rename, or archive semesters, catalogue courses, and semester offerings.', [
+      makeDashTile('layers', 'Academics', 'Academic setup', 'Create, rename, or archive semesters, catalogue courses, and semester offerings.', [
         { label: 'Open academic setup', href: '/admin/academics' },
       ]),
-      makeDashTile('03 / GEOFENCE', 'Campus boundaries', 'Review active zones, save new circle or polygon versions, and test location.', [
+      makeDashTile('map', 'Geofence', 'Campus boundaries', 'Review active zones, save circle or polygon versions, and test location.', [
         { label: 'Manage boundaries', href: '/admin/boundaries' },
       ]),
-      makeDashTile('04 / USERS & KEYS', 'Accounts & access', 'Provision single or bulk CSV accounts, recover passkeys, and manage status.', [
+      makeDashTile('users', 'Directory', 'Accounts & access', 'Provision single or bulk CSV accounts, recover passkeys, and manage status.', [
         { label: 'Manage accounts', href: '/admin/accounts' },
       ]),
-      makeDashTile('05 / OVERSIGHT', 'Audit log & integrations', 'Inspect categorized audit trails by event type and view OIDC/LTI 1.3 status.', [
+      makeDashTile('shield', 'Oversight', 'Audit log & integrations', 'Inspect categorized audit trails by event type and view OIDC/LTI 1.3 status.', [
         { label: 'Open audit log', href: '/admin/audit', quiet: true },
       ]),
-      makeDashTile('06 / TOOLS', 'Historical sessions, exports & account', 'Map legacy unlinked sessions to courses, download CSV reports, or inspect your passkeys.', [
+      makeDashTile('history', 'Records', 'Historical sessions, exports & account', 'Map unlinked sessions to courses, download CSV reports, or inspect your passkeys.', [
         { label: 'Historical sessions', href: '/sessions', quiet: true },
         { label: 'Exports', href: '/exports', quiet: true },
         { label: 'My account', href: '/account', quiet: true },
@@ -557,6 +772,13 @@ async function renderRoute() {
     await academic.renderCourse(parsed.offeringId, parsed.tab);
     return;
   }
+  if (parsed.page === 'course-overview') {
+    const label = me.role === 'professor' ? 'My teaching' : me.role === 'admin' ? 'Courses' : 'My courses';
+    setHeader('COURSE OVERVIEW', 'Loading overview…', [{ label: 'Dashboard', href: '/' }, { label, href: '/courses' }, { label: 'Course overview' }]);
+    $('#academic-panel').hidden = false;
+    await academic.renderCourseOverview(parsed.offeringId, parsed.query);
+    return;
+  }
   if (parsed.page === 'sessions') {
     setHeader('HISTORICAL SESSIONS', 'Historical unassigned sessions', [{ label: 'Dashboard', href: '/' }, { label: 'Historical sessions' }]);
     courseFilter = 'none';
@@ -613,6 +835,17 @@ async function renderRoute() {
     $('#page-account').hidden = false;
     await loadAccountPage(parsed.section);
   }
+}
+
+async function onOverviewReady(offering) {
+  courseContext = offering;
+  const courseListLabel = me.role === 'professor' ? 'My teaching' : me.role === 'admin' ? 'Courses' : 'My courses';
+  setHeader('COURSE OVERVIEW', `${offering.code} · ${offering.title}`, [
+    { label: 'Dashboard', href: '/' },
+    { label: courseListLabel, href: '/courses' },
+    { label: `${offering.code} (${offering.section})`, href: `/courses/${encodeURIComponent(offering.id)}` },
+    { label: 'Course overview' },
+  ]);
 }
 
 async function onCourseReady(offering, tab) {
@@ -683,30 +916,29 @@ async function configureSessionForm(offering) {
 /* Camera & Student Checkpoint Verification */
 function stopCamera() {
   if (scanner) { scanner.destroy(); scanner = null; }
-  $('#camera-view').hidden = true;
+  if ($('#camera-stage')) $('#camera-stage').hidden = true;
   $('#stop-camera').hidden = true;
 }
 $('#stop-camera').addEventListener('click', stopCamera);
 $('#camera').addEventListener('click', async () => {
   try {
     stopCamera();
-    $('#camera-view').hidden = false;
+    $('#camera-stage').hidden = false;
     $('#stop-camera').hidden = false;
     scanner = new QrScanner($('#camera-view'), result => { if (!processing) verifyCheckpoint(result.data); },
       { returnDetailedScanResult: true, preferredCamera: 'environment', maxScansPerSecond: 10 });
     await scanner.start();
-  } catch (error) { stopCamera(); notice(`Camera unavailable: ${error.message || error}`, true); }
-});
-$('#qr-file').addEventListener('change', async event => {
-  try {
-    if (!event.target.files[0]) return;
-    const result = await QrScanner.scanImage(event.target.files[0], { returnDetailedScanResult: true });
-    await verifyCheckpoint(result.data);
   } catch (error) {
-    notice(`Could not decode the QR image: ${error.message || error}. Use a sharp screenshot or crop around the complete QR, keeping its white border. No QR was submitted, so expiry has not been checked.`, true);
-  } finally { event.target.value = ''; }
+    stopCamera();
+    const errName = error?.name || '';
+    const msg = (errName === 'NotAllowedError' || errName === 'PermissionDeniedError')
+      ? 'Camera permission was denied. Allow camera access in your browser settings or ask your instructor for in-person verification.'
+      : (errName === 'NotFoundError' || errName === 'DevicesNotFoundError')
+        ? 'No camera was detected on this device. Ask your instructor for in-person verification.'
+        : `Camera unavailable: ${error.message || error}`;
+    notice(msg, true, true);
+  }
 });
-bind('#payload-form', form => verifyCheckpoint(formData(form).qr));
 
 function locationSample() {
   return new Promise((resolve, reject) => {
@@ -773,6 +1005,17 @@ async function handleAttemptError(error, attempt, allowGestureRetry, reachingCom
     return;
   }
   clearPendingAttempt();
+  if (error?.state === 'ALREADY_VERIFIED') {
+    lastSubmission = null;
+    $('#retry-submit').hidden = true;
+    notice(message);
+    $('#attempt-status').textContent = message;
+    reveal('#attempt-status');
+    if (me?.role === 'student' && currentRoute.page === 'session' && selected) {
+      await showStudentSession(selected, { preserveStatus: true });
+    }
+    return;
+  }
   const retryable = reachingComplete && (!error.status || error.status === 429 || error.status >= 500);
   notice(message, true);
   if (retryable && lastSubmission) {
@@ -1178,25 +1421,32 @@ async function renderStudents() {
     const credBox = el('div');
     credBody.append(renameRow, credBox);
     credPanel.append(credBody);
+    async function loadCredentials() {
+      const { credentials } = await api(`/users/${account.id}/credentials`);
+      credBox.replaceChildren();
+      for (const cred of credentials) {
+        const item = el('div', undefined, 'roster-entry');
+        item.append(el('span', `${cred.label || cred.id.slice(0, 10) + '…'} · ${cred.backed_up ? 'Synced' : 'Device-bound'} · ${cred.revoked ? 'Revoked' : 'Active'}`));
+        if (!cred.revoked) {
+          item.append(action('Revoke key', async () => {
+            if (!await confirmAction(`Revoke this passkey for ${account.reference}? Active sign-in sessions and open verification attempts started with this passkey (plus any legacy unbound sessions) will end. Active sessions on other passkeys remain signed in.`)) return;
+            const res = await api(`/users/${account.id}/credentials/${encodeURIComponent(cred.id)}/revoke`, { reason: 'Administrator individual credential revocation' });
+            if (res && res.session_revoked) {
+              forceSignOut('Passkey revoked. Sign in again with another active passkey.');
+              return;
+            }
+            notice('Passkey revoked. Active sessions on that passkey ended; other passkeys remain signed in.');
+            await loadCredentials();
+          }, 'danger'));
+        }
+        credBox.append(item);
+      }
+      if (!credentials.length) credBox.append(el('p', 'No passkeys registered.'));
+    }
     credPanel.addEventListener('toggle', async () => {
       if (!credPanel.open) return;
       try {
-        const { credentials } = await api(`/users/${account.id}/credentials`);
-        credBox.replaceChildren();
-        for (const cred of credentials) {
-          const item = el('div', undefined, 'roster-entry');
-          item.append(el('span', `${cred.label || cred.id.slice(0, 10) + '…'} · ${cred.backed_up ? 'Synced' : 'Device-bound'} · ${cred.revoked ? 'Revoked' : 'Active'}`));
-          if (!cred.revoked) {
-            item.append(action('Revoke key', async () => {
-              if (!await confirmAction(`Revoke this single passkey for ${account.reference}? Other passkeys stay active.`)) return;
-              await api(`/users/${account.id}/credentials/${encodeURIComponent(cred.id)}/revoke`, { reason: 'Administrator individual credential revocation' });
-              notice('Passkey revoked.');
-              credPanel.open = false;
-            }, 'danger'));
-          }
-          credBox.append(item);
-        }
-        if (!credentials.length) credBox.append(el('p', 'No passkeys registered.'));
+        await loadCredentials();
       } catch (error) { noticeError(error); }
     });
     row.append(credPanel);
@@ -1445,6 +1695,24 @@ async function renderStaffExportsPage(ticket) {
 }
 
 /* All roles: My Passkeys & Categorized Personal Data Export (/account) */
+const EXPORT_SECTION_KEYS = {
+  profile: 'profile',
+  credentials: 'credentials',
+  courses: 'course_enrolments',
+  sessions: 'sessions',
+  attempts: 'attempt_outcomes',
+};
+
+async function loadExportSection(section) {
+  const targetUserId = me?.id;
+  const ticket = ++exportPreviewSequence;
+  const data = await api(`/me/export?section=${encodeURIComponent(section)}`);
+  if (ticket !== exportPreviewSequence || !me || me.id !== targetUserId) return;
+  const key = EXPORT_SECTION_KEYS[section];
+  cachedExportSections[section] = key && key in data ? data[key] : data;
+  renderExportPreview();
+}
+
 $('#export-category-tabs')?.addEventListener('click', event => {
   const btn = event.target.closest('[data-export-section]');
   if (!btn) return;
@@ -1452,18 +1720,32 @@ $('#export-category-tabs')?.addEventListener('click', event => {
   renderExportPreview();
 });
 $('#export-my-data')?.addEventListener('click', async () => {
+  const btn = $('#export-my-data');
+  btn.disabled = true;
+  const targetUserId = me?.id;
   try {
     const data = await api('/me/export');
-    cachedExportData = data;
+    if (!me || me.id !== targetUserId) return;
+    for (const [sec, key] of Object.entries(EXPORT_SECTION_KEYS)) {
+      if (key in data) cachedExportSections[sec] = data[key];
+    }
+    if (currentRoute.page === 'account') renderExportPreview();
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const link = el('a');
     link.href = url;
     link.download = `attendance-data-${me.reference}.json`;
-    link.click();
-    URL.revokeObjectURL(url);
+    link.hidden = true;
+    document.body.append(link);
+    try {
+      link.click();
+    } finally {
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
     notice('Complete personal data archive (JSON) downloaded.');
   } catch (error) { noticeError(error); }
+  finally { btn.disabled = false; }
 });
 
 function renderExportPreview() {
@@ -1473,43 +1755,64 @@ function renderExportPreview() {
   const csvLink = $('#export-section-csv');
   if (csvLink) csvLink.href = `/api/v3/me/export?section=${encodeURIComponent(activeExportSection)}&format=csv`;
   const box = $('#my-export-preview');
+  if (!box) return;
   box.replaceChildren();
-  if (!cachedExportData) return;
 
-  if (activeExportSection === 'profile') {
-    const p = cachedExportData.profile;
-    const kv = el('div', undefined, 'kv-grid');
-    for (const [k, v] of [['Reference', p.reference], ['Name', p.name], ['Role', p.role], ['Status', p.active ? 'Active' : 'Inactive'], ['Created', new Date(p.created_at * 1000).toLocaleString()]]) {
-      const item = el('div', undefined, 'kv-item');
-      item.append(el('span', k, 'kv-label'), el('span', String(v), 'kv-value'));
-      kv.append(item);
+  const section = activeExportSection;
+  if (!Object.prototype.hasOwnProperty.call(cachedExportSections, section)) {
+    const loadBtn = action('Load preview', () => loadExportSection(section), 'quiet');
+    loadBtn.id = 'load-export-preview';
+    const promptActions = el('div', undefined, 'actions');
+    promptActions.append(loadBtn);
+    box.append(el('p', 'Records are loaded on demand.', 'hint'), promptActions);
+    return;
+  }
+
+  const sectionData = cachedExportSections[section];
+  const refreshBtn = action('Refresh preview', () => loadExportSection(section), 'quiet');
+  refreshBtn.id = 'load-export-preview';
+  const previewActions = el('div', undefined, 'actions');
+  previewActions.append(refreshBtn);
+
+  if (section === 'profile') {
+    const p = sectionData;
+    if (p) {
+      const kv = el('div', undefined, 'kv-grid');
+      for (const [k, v] of [['Reference', p.reference], ['Name', p.name], ['Role', p.role], ['Status', p.active ? 'Active' : 'Inactive'], ['Created', new Date(p.created_at * 1000).toLocaleString()]]) {
+        const item = el('div', undefined, 'kv-item');
+        item.append(el('span', k, 'kv-label'), el('span', String(v), 'kv-value'));
+        kv.append(item);
+      }
+      box.append(kv);
+    } else {
+      box.append(el('p', 'No records in this category.'));
     }
-    box.append(kv);
+    box.append(previewActions);
     return;
   }
 
   const table = el('table');
   const head = el('tr');
   let rows = [];
-  if (activeExportSection === 'sessions') {
+  if (section === 'sessions') {
     for (const h of ['Date', 'Class', 'Checkpoints', 'Result', 'Review']) head.append(el('th', h));
-    rows = (cachedExportData.sessions || []).map(s => [
+    rows = (sectionData || []).map(s => [
       s.held_on || '—', s.title, s.attendance.checkpoints.join(' + ') || '—',
       attendanceLabel(s.attendance), s.review_request ? `${s.review_request.reason.replaceAll('_', ' ')} (${s.review_request.open ? 'Open' : 'Resolved'})` : '—',
     ]);
-  } else if (activeExportSection === 'courses') {
+  } else if (section === 'courses') {
     for (const h of ['Semester', 'Course', 'Section', 'Membership']) head.append(el('th', h));
-    rows = (cachedExportData.course_enrolments || []).map(c => [
+    rows = (sectionData || []).map(c => [
       c.semester, `${c.code} · ${c.title}`, c.section, c.active ? 'Enrolled' : 'Withdrawn',
     ]);
-  } else if (activeExportSection === 'attempts') {
+  } else if (section === 'attempts') {
     for (const h of ['Stage', 'Accepted', 'Status', 'Outcome', 'Geofence']) head.append(el('th', h));
-    rows = (cachedExportData.attempt_outcomes || []).map(a => [
+    rows = (sectionData || []).map(a => [
       a.stage, new Date(a.accepted_at * 1000).toLocaleString(), a.status, a.outcome || '—', a.geofence_result || '—',
     ]);
-  } else if (activeExportSection === 'credentials') {
+  } else if (section === 'credentials') {
     for (const h of ['Label', 'Type', 'Status', 'Created', 'Last used']) head.append(el('th', h));
-    rows = (cachedExportData.credentials || []).map(c => [
+    rows = (sectionData || []).map(c => [
       c.label || `Passkey ${c.id.slice(0, 8)}…`, c.backed_up ? 'Synced' : 'Device-bound',
       c.revoked ? 'Revoked' : 'Active', new Date(c.created_at * 1000).toLocaleString(),
       c.last_used_at ? new Date(c.last_used_at * 1000).toLocaleString() : 'Never',
@@ -1525,12 +1828,15 @@ function renderExportPreview() {
   wrap.append(table);
   box.append(wrap);
   if (!rows.length) box.append(el('p', 'No records in this category.'));
+  box.append(previewActions);
 }
 
 async function loadAccountPage(section = 'sessions') {
   activeExportSection = ['sessions', 'courses', 'attempts', 'credentials', 'profile'].includes(section) ? section : 'sessions';
-  const [credRes, exportRes] = await Promise.all([api('/me/credentials'), api('/me/export')]);
-  cachedExportData = exportRes;
+  const targetUserId = me?.id;
+  const ticket = routeGeneration;
+  const credRes = await api('/me/credentials');
+  if (ticket !== routeGeneration || !me || me.id !== targetUserId) return;
   const credBox = $('#my-credentials-list');
   credBox.replaceChildren();
   if (credRes.credentials.length) {
@@ -1666,9 +1972,50 @@ async function showStudentSession(id, { preserveStatus = false } = {}) {
     $('#retry-submit').hidden = true;
     $('#retry-result').hidden = true;
   }
+  const doneStages = session.attendance?.checkpoints || [];
+  const openWindows = session.windows.filter(w => w.open);
+  const openUnverified = openWindows.filter(w => !doneStages.includes(w.stage));
+  const openVerified = openWindows.filter(w => doneStages.includes(w.stage));
+  const bothVerified = doneStages.includes('START') && doneStages.includes('END');
+  const camBtn = $('#camera');
+  const banner = $('#student-verify-banner');
   $('#student-verify-context').textContent = session.course
-    ? `Scan the rotating QR displayed for ${session.course.code} — ${session.title}. Only tokens for this class session are accepted here.`
-    : `Scan the rotating QR displayed for ${session.title}. Only tokens for this class session are accepted here.`;
+    ? `Live camera scan for ${session.course.code} — ${session.title}.`
+    : `Live camera scan for ${session.title}.`;
+  if (bothVerified) {
+    stopCamera();
+    camBtn.hidden = true;
+    banner.textContent = `Attendance verified (${attendanceLabel(session.attendance)}).`;
+    banner.className = 'verify-banner';
+    banner.hidden = false;
+  } else if (openUnverified.length) {
+    camBtn.hidden = false;
+    camBtn.disabled = false;
+    camBtn.textContent = `Scan ${openUnverified[0].stage} QR`;
+    banner.hidden = true;
+  } else if (openVerified.length) {
+    stopCamera();
+    camBtn.hidden = true;
+    banner.textContent = `${openVerified.map(w => w.stage).join(' & ')} checkpoint verified for this session.`;
+    banner.className = 'verify-banner';
+    banner.hidden = false;
+  } else if (doneStages.includes('START')) {
+    stopCamera();
+    camBtn.hidden = false;
+    camBtn.disabled = true;
+    camBtn.textContent = 'Waiting for END checkpoint';
+    banner.textContent = 'START verified. Waiting for END checkpoint to open.';
+    banner.className = 'verify-banner waiting';
+    banner.hidden = false;
+  } else {
+    stopCamera();
+    camBtn.hidden = false;
+    camBtn.disabled = true;
+    camBtn.textContent = 'No open checkpoint';
+    banner.textContent = 'No checkpoint is currently open for this session.';
+    banner.className = 'verify-banner waiting';
+    banner.hidden = false;
+  }
 
   const reviewCard = $('#student-session-review');
   reviewCard.replaceChildren(el('h3', 'Attendance review'));
@@ -1710,7 +2057,10 @@ $('#refresh').addEventListener('click', () => {
   op.catch(noticeError);
 });
 
+let rosterFilter = 'all';
+
 async function showSession(id) {
+  if (selected !== id) rosterFilter = 'all';
   selected = id;
   const res = await api(`/sessions/${encodeURIComponent(id)}`);
   if (Number.isFinite(res.server_time)) lastServerTime = res.server_time;
@@ -1771,8 +2121,12 @@ async function showSession(id) {
     duration.max = '1440';
     duration.value = '5';
     duration.setAttribute('aria-label', `${stage} duration in minutes`);
+    const durWrap = el('div', undefined, 'input-unit-wrap');
+    durWrap.append(duration, el('span', 'min', 'input-unit'));
+    const durLabel = el('label', 'Duration', 'compact-field');
+    durLabel.append(durWrap);
     const actionsRow = el('div', undefined, 'form-row');
-    actionsRow.append(field('Duration in minutes', duration), action(`Open ${stage}`, async () => {
+    actionsRow.append(durLabel, action(`Open ${stage}`, async () => {
       await api(`/sessions/${id}/windows`, { stage, duration_seconds: Number(duration.value) * 60 });
       notice(`${stage} checkpoint opened.`);
       await showSession(id);
@@ -1796,7 +2150,8 @@ async function showSession(id) {
         await showSession(id);
       }, 'danger'));
     }
-    row.append(actionsRow, btnRow);
+    row.append(actionsRow);
+    if (btnRow.childElementCount) row.append(btnRow);
     cpGrid.append(row);
   }
   controls.append(cpGrid);
@@ -1853,64 +2208,113 @@ async function loadRoster(id, offset = 0) {
   if (summary) {
     container.append(el('p', `Enrolled: ${summary.enrolled} · START verified: ${summary.start_verified} · END verified: ${summary.end_verified}`, 'session-meta'));
   }
-  const table = el('table');
-  const heading = el('tr');
-  for (const label of ['Student', 'Checkpoints', 'Result']) heading.append(el('th', label));
-  table.append(heading);
-  for (const row of attendance) {
-    const tr = el('tr');
-    const cpLabel = (row.checkpoints.join(' + ') || '—') + (row.in_person_stages?.length ? ` (in-person: ${row.in_person_stages.join('+')})` : '');
-    tr.append(el('td', `${row.name} (${row.reference})`), el('td', cpLabel), el('td', attendanceLabel(row)));
-    table.append(tr);
+
+  const isPending = r => r.state === 'PENDING_REVIEW' || Boolean(r.review_reason);
+  const isVerified = r => r.state === 'PRESENT';
+  const isUnverified = r => r.state !== 'PRESENT' && r.state !== 'ABSENT';
+  const counts = {
+    all: attendance.length,
+    unverified: attendance.filter(isUnverified).length,
+    pending: attendance.filter(isPending).length,
+    verified: attendance.filter(isVerified).length,
+  };
+  const chips = el('div', undefined, 'filter-chips');
+  for (const [key, label] of [
+    ['all', `All (${counts.all})`],
+    ['unverified', `Unverified (${counts.unverified})`],
+    ['pending', `Pending review (${counts.pending})`],
+    ['verified', `Verified (${counts.verified})`],
+  ]) {
+    const chip = el('button', label, `filter-chip${rosterFilter === key ? ' active' : ''}`);
+    chip.type = 'button';
+    chip.addEventListener('click', () => {
+      rosterFilter = key;
+      renderRosterRows();
+    });
+    chips.append(chip);
   }
-  const wrap = el('div', undefined, 'table-wrap');
-  wrap.append(table);
-  container.append(wrap);
+  const rowsHost = el('div');
+  container.append(chips, rowsHost);
+
+  function renderRosterRows() {
+    for (const btn of chips.querySelectorAll('.filter-chip')) {
+      const idx = [...chips.children].indexOf(btn);
+      const keys = ['all', 'unverified', 'pending', 'verified'];
+      btn.classList.toggle('active', keys[idx] === rosterFilter);
+    }
+    rowsHost.replaceChildren();
+    const filtered = attendance.filter(r => {
+      if (rosterFilter === 'unverified') return isUnverified(r);
+      if (rosterFilter === 'pending') return isPending(r);
+      if (rosterFilter === 'verified') return isVerified(r);
+      return true;
+    });
+    const table = el('table');
+    const heading = el('tr');
+    for (const label of ['Student', 'Checkpoints', 'Result']) heading.append(el('th', label));
+    table.append(heading);
+    for (const row of filtered) {
+      const tr = el('tr');
+      const cpLabel = (row.checkpoints.join(' + ') || '—') + (row.in_person_stages?.length ? ` (in-person: ${row.in_person_stages.join('+')})` : '');
+      tr.append(el('td', `${row.name} (${row.reference})`), el('td', cpLabel), el('td', attendanceLabel(row)));
+      table.append(tr);
+    }
+    const wrap = el('div', undefined, 'table-wrap');
+    wrap.append(table);
+    rowsHost.append(wrap);
+    if (!attendance.length) rowsHost.append(el('p', 'No students enrolled yet.'));
+    else if (!filtered.length) rowsHost.append(el('p', 'No students match this filter.'));
+    if (filtered.length) {
+      const accordions = el('div', undefined, 'review-accordions');
+      for (const student of filtered) {
+        const req = student.review_reason ? { reason: student.review_reason } : null;
+        const details = el('details');
+        details.append(el('summary', `Review / in-person fallback: ${student.name}${req ? ' · ' + req.reason.replaceAll('_', ' ') : ''}`));
+        const body = el('div', undefined, 'details-body stack');
+        const select = el('select');
+        select.setAttribute('aria-label', `Reviewed result for ${student.reference}`);
+        for (const [value, label] of [['PRESENT:ON_TIME', 'Present · on time'], ['PRESENT:LATE', 'Present · late'], ['ABSENT:', 'Absent (human decision)'], ['PENDING_REVIEW:', 'Pending review']]) {
+          const option = el('option', label);
+          option.value = value;
+          select.append(option);
+        }
+        const reason = el('input');
+        reason.maxLength = 300;
+        const revRow = el('div', undefined, 'form-row');
+        revRow.append(field('Reviewed outcome', select), field('Reason (no precise location or biometric data)', reason), action('Save reviewed result', async () => {
+          const [state, timing] = select.value.split(':');
+          await api(`/sessions/${id}/review`, { student_id: student.id, state, timing: timing || null, reason: reason.value });
+          notice('Reviewed result saved with audit evidence.');
+          await loadRoster(id, offset);
+        }));
+        const ipStage = el('select');
+        for (const [v, l] of [['START', 'START checkpoint'], ['END', 'END checkpoint'], ['BOTH', 'Both START & END']]) {
+          const opt = el('option', l);
+          opt.value = v;
+          ipStage.append(opt);
+        }
+        const ipReason = el('select');
+        for (const [v, l] of [['ACCESSIBILITY', 'Accessibility accommodation'], ['DEVICE_UNAVAILABLE', 'No phone / dead battery'], ['TECHNICAL_FAILURE', 'Device/browser failure']]) {
+          const opt = el('option', l);
+          opt.value = v;
+          ipReason.append(opt);
+        }
+        const ipRow = el('div', undefined, 'form-row');
+        ipRow.append(field('In-person fallback stage', ipStage), field('Fallback reason', ipReason), action('Verify in person', async () => {
+          await api(`/sessions/${id}/in-person`, { student_id: student.id, stage: ipStage.value, reason: ipReason.value });
+          notice('In-person verification recorded with audit evidence.');
+          await loadRoster(id, offset);
+        }, 'quiet'));
+        body.append(revRow, ipRow);
+        details.append(body);
+        accordions.append(details);
+      }
+      rowsHost.append(accordions);
+    }
+  }
+
+  renderRosterRows();
   container.append(pageControls(page, next => loadRoster(id, next), 'students'));
-  if (!attendance.length) container.append(el('p', 'No students enrolled yet.'));
-  for (const student of attendance) {
-    const req = student.review_reason ? { reason: student.review_reason } : null;
-    const details = el('details');
-    details.append(el('summary', `Review / in-person fallback: ${student.name}${req ? ' · ' + req.reason.replaceAll('_', ' ') : ''}`));
-    const body = el('div', undefined, 'details-body stack');
-    const select = el('select');
-    select.setAttribute('aria-label', `Reviewed result for ${student.reference}`);
-    for (const [value, label] of [['PRESENT:ON_TIME', 'Present · on time'], ['PRESENT:LATE', 'Present · late'], ['ABSENT:', 'Absent (human decision)'], ['PENDING_REVIEW:', 'Pending review']]) {
-      const option = el('option', label);
-      option.value = value;
-      select.append(option);
-    }
-    const reason = el('input');
-    reason.maxLength = 300;
-    const revRow = el('div', undefined, 'form-row');
-    revRow.append(field('Reviewed outcome', select), field('Reason (no precise location or biometric data)', reason), action('Save reviewed result', async () => {
-      const [state, timing] = select.value.split(':');
-      await api(`/sessions/${id}/review`, { student_id: student.id, state, timing: timing || null, reason: reason.value });
-      notice('Reviewed result saved with audit evidence.');
-      await loadRoster(id);
-    }));
-    const ipStage = el('select');
-    for (const [v, l] of [['START', 'START checkpoint'], ['END', 'END checkpoint'], ['BOTH', 'Both START & END']]) {
-      const opt = el('option', l);
-      opt.value = v;
-      ipStage.append(opt);
-    }
-    const ipReason = el('select');
-    for (const [v, l] of [['ACCESSIBILITY', 'Accessibility accommodation'], ['DEVICE_UNAVAILABLE', 'No phone / dead battery'], ['TECHNICAL_FAILURE', 'Device/browser failure']]) {
-      const opt = el('option', l);
-      opt.value = v;
-      ipReason.append(opt);
-    }
-    const ipRow = el('div', undefined, 'form-row');
-    ipRow.append(field('In-person fallback stage', ipStage), field('Fallback reason', ipReason), action('Verify in person', async () => {
-      await api(`/sessions/${id}/in-person`, { student_id: student.id, stage: ipStage.value, reason: ipReason.value });
-      notice('In-person verification recorded with audit evidence.');
-      await loadRoster(id);
-    }, 'quiet'));
-    body.append(revRow, ipRow);
-    details.append(body);
-    container.append(details);
-  }
 }
 
 /* QR Display & Fullscreen Projector */
@@ -2040,19 +2444,22 @@ bind('#session-form', async form => {
 
 /* Boot & Background Polling */
 async function boot() {
+  cachedExportSections = {};
+  exportPreviewSequence++;
   try { me = await api('/me'); }
   catch (error) {
     if (error.status !== 401) noticeError(error);
     return;
   }
   $('#identity').textContent = `${me.name} · ${me.role}`;
+  if ($('#landing-shell')) $('#landing-shell').hidden = true;
+  if ($('#app-shell')) $('#app-shell').hidden = false;
   $('#intro-hero').hidden = true;
   $('#auth-panel').hidden = true;
   $('#workspace').hidden = false;
-  $('#logout').hidden = false;
-  $('#nav-home').hidden = false;
+  buildSidebar();
   academic = createAcademicWorkspace({
-    api, el, field, action, pageControls, notice, noticeError, confirmAction, user: me, navigate, onCourseReady,
+    api, el, field, action, pageControls, notice, noticeError, confirmAction, user: me, navigate, onCourseReady, onOverviewReady,
   });
   await renderRoute();
   updatePolling();
@@ -2065,7 +2472,7 @@ const sessionPoller = createPoller({
     }
     return refresh().catch(noticeError);
   },
-  canPoll: () => me?.role === 'student' && (Boolean(courseFilter) || (currentRoute.page === 'session' && Boolean(selected))) && !processing && !refreshRequests && !document.hidden && navigator.onLine,
+  canPoll: () => me?.role === 'student' && (Boolean(courseFilter) || (currentRoute.page === 'session' && Boolean(selected))) && !processing && !scanner && !refreshRequests && !document.hidden && navigator.onLine,
   delay: () => sessions.some(session => session.windows.some(window => window.open)) ? 30000 : 60000,
 });
 function updatePolling() {

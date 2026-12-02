@@ -2,6 +2,21 @@
 from datetime import date
 import re
 from flask import Blueprint, g, jsonify, request
+from .audit_events import (
+    ACADEMIC_ARCHIVE_ACTIONS,
+    COURSE_CREATED,
+    COURSE_ENROLLED,
+    COURSE_UPDATED,
+    COURSE_WITHDRAWN,
+    OFFERING_CREATED,
+    OFFERING_INSTRUCTOR_ADDED,
+    OFFERING_INSTRUCTOR_REMOVED,
+    OFFERING_PROFESSOR_CHANGED,
+    OFFERING_UPDATED,
+    SEMESTER_CREATED,
+    SEMESTER_UPDATED,
+    SESSION_COURSE_ASSIGNED,
+)
 from .common import ApiError, audit, body, now, page_info, page_request, require_user, text, uid
 from .db import get_db, read_snapshot, transaction, lock_resource
 
@@ -130,7 +145,7 @@ def create_semester():
         stamp = now()
         db.execute('INSERT INTO semesters(id,label,starts_on,ends_on,archived_at,created_by,created_at) VALUES(?,?,?,?,NULL,?,?)',
                    (identifier, label, start, end, g.user['id'], stamp))
-        audit(db, g.user['id'], 'SEMESTER_CREATED', identifier, stamp=stamp)
+        audit(db, g.user['id'], SEMESTER_CREATED, identifier, stamp=stamp)
     return jsonify({'id': identifier}), 201
 
 
@@ -155,7 +170,7 @@ def edit_semester(identifier):
             raise ApiError('Existing class dates fall outside the updated semester range.', 409)
         stamp = now()
         db.execute('UPDATE semesters SET label=?,starts_on=?,ends_on=? WHERE id=?', (label, start, end, identifier))
-        audit(db, g.user['id'], 'SEMESTER_UPDATED', identifier,
+        audit(db, g.user['id'], SEMESTER_UPDATED, identifier,
               {'previous': {'label': old['label'], 'starts_on': old['starts_on'], 'ends_on': old['ends_on']},
                'new': {'label': label, 'starts_on': start, 'ends_on': end}}, stamp=stamp)
     return jsonify({'ok': True})
@@ -186,7 +201,7 @@ def create_course():
         stamp = now()
         db.execute('INSERT INTO courses(id,code,title,archived_at,created_by,created_at) VALUES(?,?,?,NULL,?,?)',
                    (identifier, code, title, g.user['id'], stamp))
-        audit(db, g.user['id'], 'COURSE_CREATED', identifier, stamp=stamp)
+        audit(db, g.user['id'], COURSE_CREATED, identifier, stamp=stamp)
     return jsonify({'id': identifier}), 201
 
 
@@ -201,7 +216,7 @@ def edit_course(identifier):
             raise ApiError('Course not found.', 404, 'NOT_FOUND')
         stamp = now()
         db.execute('UPDATE courses SET title=? WHERE id=?', (title, identifier))
-        audit(db, g.user['id'], 'COURSE_UPDATED', identifier,
+        audit(db, g.user['id'], COURSE_UPDATED, identifier,
               {'previous_title': old['title'], 'title': title}, stamp=stamp)
     return jsonify({'ok': True})
 
@@ -248,7 +263,7 @@ def create_offering():
         stamp = now()
         db.execute('INSERT INTO course_offerings(id,course_id,semester_id,section,professor_id,archived_at,created_at,boundary_zone) VALUES(?,?,?,?,?,NULL,?,?)',
                    (identifier, course_id, semester_id, section, professor, stamp, zone))
-        audit(db, g.user['id'], 'OFFERING_CREATED', identifier, {'boundary_zone': zone}, stamp=stamp)
+        audit(db, g.user['id'], OFFERING_CREATED, identifier, {'boundary_zone': zone}, stamp=stamp)
     return jsonify({'id': identifier}), 201
 
 
@@ -269,7 +284,7 @@ def edit_offering(identifier):
                 raise ApiError('Selected boundary zone does not exist.', 400)
         stamp = now()
         db.execute('UPDATE course_offerings SET section=?,boundary_zone=? WHERE id=?', (new_section, new_zone, identifier))
-        audit(db, g.user['id'], 'OFFERING_UPDATED', identifier,
+        audit(db, g.user['id'], OFFERING_UPDATED, identifier,
               {'section': new_section, 'boundary_zone': new_zone}, stamp=stamp)
     return jsonify({'ok': True})
 
@@ -385,12 +400,12 @@ def manage_instructor(identifier):
             db.execute('''INSERT INTO offering_instructors(offering_id,user_id,role,added_by,created_at) VALUES(?,?,?,?,?)
                 ON CONFLICT(offering_id,user_id) DO UPDATE SET role=excluded.role,added_by=excluded.added_by''',
                 (identifier, staff['id'], role, g.user['id'], stamp))
-            audit(db, g.user['id'], 'OFFERING_INSTRUCTOR_ADDED', identifier, {'user_id': staff['id'], 'role': role}, stamp=stamp)
+            audit(db, g.user['id'], OFFERING_INSTRUCTOR_ADDED, identifier, {'user_id': staff['id'], 'role': role}, stamp=stamp)
         else:
             deleted = db.execute('DELETE FROM offering_instructors WHERE offering_id=? AND user_id=?', (identifier, staff['id']))
             if deleted.rowcount == 0:
                 raise ApiError('Professor is not assigned as a co-instructor or TA for this course.', 404)
-            audit(db, g.user['id'], 'OFFERING_INSTRUCTOR_REMOVED', identifier, {'user_id': staff['id']}, stamp=stamp)
+            audit(db, g.user['id'], OFFERING_INSTRUCTOR_REMOVED, identifier, {'user_id': staff['id']}, stamp=stamp)
     return jsonify({'ok': True})
 
 
@@ -432,7 +447,7 @@ def enrol_course(identifier):
         db.execute('''INSERT INTO course_enrolments(offering_id,user_id,active,joined_at,updated_at) VALUES(?,?,?,?,?)
           ON CONFLICT(offering_id,user_id) DO UPDATE SET active=excluded.active,updated_at=excluded.updated_at''',
           (identifier, student['id'], int(active), stamp, stamp))
-        audit(db, g.user['id'], 'COURSE_ENROLLED' if active else 'COURSE_WITHDRAWN', identifier,
+        audit(db, g.user['id'], COURSE_ENROLLED if active else COURSE_WITHDRAWN, identifier,
               {'student_id': student['id']}, stamp=stamp)
     return jsonify({'ok': True})
 
@@ -447,7 +462,7 @@ def assign_professor(identifier):
         stamp = now()
         db.execute('DELETE FROM offering_instructors WHERE offering_id=? AND user_id=?', (identifier, professor))
         db.execute('UPDATE course_offerings SET professor_id=? WHERE id=?', (professor, identifier))
-        audit(db, g.user['id'], 'OFFERING_PROFESSOR_CHANGED', identifier,
+        audit(db, g.user['id'], OFFERING_PROFESSOR_CHANGED, identifier,
               {'previous': row['professor_id'], 'professor_id': professor}, stamp=stamp)
     return jsonify({'ok': True})
 
@@ -481,7 +496,7 @@ def archive_academic(kind, identifier):
                 raise ApiError('Close checkpoints and let accepted attempts finish before archiving.', 409, 'SESSION_BUSY')
             db.execute('UPDATE windows SET closed_at=COALESCE(closed_at,?) WHERE session_id IN (SELECT s.id FROM class_sessions s JOIN course_offerings o ON o.id=s.offering_id WHERE ' + scope + ')', (stamp, identifier))
         db.execute(f'UPDATE {table} SET archived_at=? WHERE id=?', (stamp if archived else None, identifier))
-        audit(db, g.user['id'], kind.upper() + ('_ARCHIVED' if archived else '_RESTORED'), identifier, stamp=stamp)
+        audit(db, g.user['id'], ACADEMIC_ARCHIVE_ACTIONS[(kind, archived)], identifier, stamp=stamp)
     return jsonify({'ok': True})
 
 
@@ -513,8 +528,206 @@ def attach_session(session_id):
             db.execute('UPDATE class_sessions SET offering_id=?,held_on=? WHERE id=?', (identifier, held_on, session_id))
         else:
             db.execute('UPDATE class_sessions SET offering_id=? WHERE id=?', (identifier, session_id))
-        audit(db, g.user['id'], 'SESSION_COURSE_ASSIGNED', session_id, {'offering_id': identifier, 'held_on': held_on}, stamp=stamp)
+        audit(db, g.user['id'], SESSION_COURSE_ASSIGNED, session_id, {'offering_id': identifier, 'held_on': held_on}, stamp=stamp)
     return jsonify({'ok': True})
+
+
+@academics.get('/offerings/<identifier>/overview')
+@require_user()
+def offering_overview(identifier):
+    limit, offset, _, pattern = page_request(default=50)
+    if limit > 100:
+        raise ApiError('Page size must be at most 100.')
+    try:
+        session_limit = int(request.args.get('session_limit', 50))
+        session_offset = int(request.args.get('session_offset', 0))
+    except ValueError:
+        raise ApiError('Session pagination values must be integers.')
+    if not 1 <= session_limit <= 100 or not 0 <= session_offset <= 1_000_000:
+        raise ApiError('Session page size must be 1..100 and session offset 0..1000000.')
+    status_filter = (request.args.get('status') or 'all').strip().lower()
+    valid_statuses = ('all', 'attention', 'on_time', 'late', 'absent', 'pending', 'incomplete')
+    if status_filter not in valid_statuses:
+        raise ApiError('Invalid status filter.')
+    with read_snapshot() as db:
+        row = offering_access(identifier)
+        item = offering_json(row)
+        item['summary'] = summary(identifier)
+        stamp = now()
+        if g.user['role'] == 'student':
+            student_status_where = {
+                'all': '1=1',
+                'attention': "(r.result IN ('ABSENT','PENDING_REVIEW') OR r.result IS NULL OR r.open_review=1)",
+                'on_time': "(r.result='PRESENT' AND r.timing='ON_TIME')",
+                'late': "(r.result='PRESENT' AND r.timing='LATE')",
+                'absent': "r.result='ABSENT'",
+                'pending': "(r.result='PENDING_REVIEW' OR r.open_review=1)",
+                'incomplete': 'r.result IS NULL',
+            }[status_filter]
+            clauses = ['s.offering_id=?', 'e.user_id=?']
+            rows = list(db.execute(
+                'WITH records AS (' + record_query(clauses) + ''')
+                SELECT s.id,s.title,s.held_on,s.cancelled,s.archived_at,
+                       r.start_stage,r.end_stage,r.result,r.timing,r.open_review
+                FROM records r JOIN class_sessions s ON s.id=r.session_id
+                WHERE ''' + student_status_where + '''
+                ORDER BY CASE WHEN s.held_on IS NULL THEN 1 ELSE 0 END,s.held_on ASC,s.created_at ASC,s.id
+                LIMIT ? OFFSET ?''',
+                [stamp, stamp, stamp, identifier, g.user['id'], session_limit + 1, session_offset],
+            ))
+            totals = {
+                'sessions_held': item['summary']['sessions'],
+                'present_on_time': max(0, item['summary']['present'] - item['summary']['late']),
+                'present_late': item['summary']['late'],
+                'absent': item['summary']['absent'],
+                'pending': item['summary']['pending'],
+                'incomplete': item['summary']['incomplete'],
+                'open_reviews': item['summary']['open_reviews'],
+            }
+            sessions_list = []
+            for r in rows[:session_limit]:
+                state = r['result']
+                timing = r['timing'] if state == 'PRESENT' else None
+                checkpoints = [stage for stage in (r['start_stage'], r['end_stage']) if stage]
+                sessions_list.append({
+                    'id': r['id'],
+                    'title': r['title'],
+                    'held_on': r['held_on'],
+                    'cancelled': bool(r['cancelled']),
+                    'archived': r['archived_at'] is not None,
+                    'checkpoints': checkpoints,
+                    'state': state,
+                    'timing': timing,
+                    'open_review': bool(r['open_review']),
+                })
+            return jsonify({
+                'offering': item,
+                'scope': 'student',
+                'totals': totals,
+                'sessions': sessions_list,
+                'sessions_page': page_info(rows, session_limit, session_offset),
+                'students': [],
+            })
+
+        can_view_roster = bool(item['can_manage'] or item['instructor_role'] == 'ta')
+        if can_view_roster:
+            item['active_students'] = db.execute(
+                'SELECT count(*) FROM course_enrolments ce JOIN users u ON u.id=ce.user_id WHERE ce.offering_id=? AND ce.active=1 AND u.active=1',
+                (identifier,),
+            ).fetchone()[0]
+        s_clauses = ['s.offering_id=?']
+        s_args = [identifier]
+        if g.user['role'] == 'professor':
+            s_clauses.append('(s.professor_id=? OR EXISTS(SELECT 1 FROM offering_instructors oi WHERE oi.offering_id=s.offering_id AND oi.user_id=?))')
+            s_args.extend([g.user['id'], g.user['id']])
+        s_where = ' AND '.join(s_clauses)
+
+        session_rows = list(db.execute(
+            'WITH records AS (' + record_query(s_clauses) + ''')
+            SELECT s.id,s.title,s.held_on,s.cancelled,s.archived_at,
+                   COUNT(r.user_id) AS enrolled,
+                   COALESCE(SUM(CASE WHEN r.result='PRESENT' AND r.timing='ON_TIME' THEN 1 ELSE 0 END),0) AS present_on_time,
+                   COALESCE(SUM(CASE WHEN r.result='PRESENT' AND r.timing='LATE' THEN 1 ELSE 0 END),0) AS present_late,
+                   COALESCE(SUM(CASE WHEN r.result='ABSENT' THEN 1 ELSE 0 END),0) AS absent,
+                   COALESCE(SUM(CASE WHEN r.result='PENDING_REVIEW' THEN 1 ELSE 0 END),0) AS pending,
+                   COALESCE(SUM(CASE WHEN r.user_id IS NOT NULL AND r.result IS NULL THEN 1 ELSE 0 END),0) AS incomplete,
+                   COALESCE(SUM(COALESCE(r.open_review,0)),0) AS open_reviews
+            FROM class_sessions s LEFT JOIN records r ON r.session_id=s.id
+            WHERE ''' + s_where + '''
+            GROUP BY s.id,s.title,s.held_on,s.cancelled,s.archived_at,s.created_at
+            ORDER BY CASE WHEN s.held_on IS NULL THEN 1 ELSE 0 END,s.held_on ASC,s.created_at ASC,s.id
+            LIMIT ? OFFSET ?''',
+            [stamp, stamp, stamp, *s_args, *s_args, session_limit + 1, session_offset],
+        ))
+        sessions_list = [{
+            'id': r['id'],
+            'title': r['title'],
+            'held_on': r['held_on'],
+            'cancelled': bool(r['cancelled']),
+            'archived': r['archived_at'] is not None,
+            'enrolled': r['enrolled'],
+            'present_on_time': r['present_on_time'],
+            'present_late': r['present_late'],
+            'absent': r['absent'],
+            'pending': r['pending'],
+            'incomplete': r['incomplete'],
+            'open_reviews': r['open_reviews'],
+        } for r in session_rows[:session_limit]]
+
+        totals = {
+            'sessions_held': item['summary']['sessions'],
+            'records': item['summary']['records'],
+            'present_on_time': max(0, item['summary']['present'] - item['summary']['late']),
+            'present_late': item['summary']['late'],
+            'absent': item['summary']['absent'],
+            'pending': item['summary']['pending'],
+            'incomplete': item['summary']['incomplete'],
+            'open_reviews': item['summary']['open_reviews'],
+        }
+        if can_view_roster:
+            totals['active_students'] = item['active_students']
+
+        status_having = {
+            'all': '1=1',
+            'attention': "(COALESCE(SUM(CASE WHEN r.user_id IS NOT NULL AND (r.result IN ('ABSENT','PENDING_REVIEW') OR r.result IS NULL) THEN 1 ELSE 0 END),0) > 0 OR COALESCE(SUM(COALESCE(r.open_review,0)),0) > 0)",
+            'on_time': "COALESCE(SUM(CASE WHEN r.result='PRESENT' AND r.timing='ON_TIME' THEN 1 ELSE 0 END),0) > 0",
+            'late': "COALESCE(SUM(CASE WHEN r.result='PRESENT' AND r.timing='LATE' THEN 1 ELSE 0 END),0) > 0",
+            'absent': "COALESCE(SUM(CASE WHEN r.result='ABSENT' THEN 1 ELSE 0 END),0) > 0",
+            'pending': "(COALESCE(SUM(CASE WHEN r.result='PENDING_REVIEW' THEN 1 ELSE 0 END),0) > 0 OR COALESCE(SUM(COALESCE(r.open_review,0)),0) > 0)",
+            'incomplete': "COALESCE(SUM(CASE WHEN r.user_id IS NOT NULL AND r.result IS NULL THEN 1 ELSE 0 END),0) > 0",
+        }[status_filter]
+
+        membership_clause = (
+            '(EXISTS(SELECT 1 FROM course_enrolments ce WHERE ce.offering_id=? AND ce.user_id=u.id AND ce.active=1) '
+            'OR EXISTS(SELECT 1 FROM enrolments e JOIN class_sessions s ON s.id=e.session_id WHERE e.user_id=u.id AND ' + s_where + '))'
+            if can_view_roster
+            else 'EXISTS(SELECT 1 FROM enrolments e JOIN class_sessions s ON s.id=e.session_id WHERE e.user_id=u.id AND ' + s_where + ')'
+        )
+        membership_args = ([identifier, *s_args] if can_view_roster else [*s_args])
+
+        student_rows = list(db.execute(
+            'WITH records AS (' + record_query(s_clauses) + ''')
+            SELECT u.id,u.reference,u.name,u.active,
+                   COUNT(r.session_id) AS sessions,
+                   COALESCE(SUM(CASE WHEN r.result='PRESENT' AND r.timing='ON_TIME' THEN 1 ELSE 0 END),0) AS present_on_time,
+                   COALESCE(SUM(CASE WHEN r.result='PRESENT' AND r.timing='LATE' THEN 1 ELSE 0 END),0) AS present_late,
+                   COALESCE(SUM(CASE WHEN r.result='ABSENT' THEN 1 ELSE 0 END),0) AS absent,
+                   COALESCE(SUM(CASE WHEN r.result='PENDING_REVIEW' THEN 1 ELSE 0 END),0) AS pending,
+                   COALESCE(SUM(CASE WHEN r.user_id IS NOT NULL AND r.result IS NULL THEN 1 ELSE 0 END),0) AS incomplete,
+                   COALESCE(SUM(COALESCE(r.open_review,0)),0) AS open_reviews
+            FROM users u
+            LEFT JOIN records r ON r.user_id=u.id
+            WHERE (LOWER(u.name) LIKE ? ESCAPE '\\' OR LOWER(u.reference) LIKE ? ESCAPE '\\')
+              AND ''' + membership_clause + '''
+            GROUP BY u.id,u.reference,u.name,u.active
+            HAVING ''' + status_having + '''
+            ORDER BY u.reference,u.id
+            LIMIT ? OFFSET ?''',
+            [stamp, stamp, stamp, *s_args, pattern, pattern, *membership_args, limit + 1, offset],
+        ))
+        students_list = [{
+            'id': r['id'],
+            'reference': r['reference'],
+            'name': r['name'],
+            'active': bool(r['active']),
+            'sessions': r['sessions'],
+            'present_on_time': r['present_on_time'],
+            'present_late': r['present_late'],
+            'absent': r['absent'],
+            'pending': r['pending'],
+            'incomplete': r['incomplete'],
+            'open_reviews': r['open_reviews'],
+        } for r in student_rows[:limit]]
+
+        return jsonify({
+            'offering': item,
+            'scope': 'staff',
+            'totals': totals,
+            'sessions': sessions_list,
+            'sessions_page': page_info(session_rows, session_limit, session_offset),
+            'students': students_list,
+            'students_page': page_info(student_rows, limit, offset),
+        })
 
 
 @academics.get('/offerings/<identifier>/register')

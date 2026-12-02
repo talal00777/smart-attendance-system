@@ -51,7 +51,7 @@ With the environment configured, run this command inside the application contain
 python app_v3.py init-db
 ```
 
-It creates schema version 4 in an empty compatible schema and preserves an existing current application database. It refuses incompatible schemas rather than overwriting tables. Future schema upgrades need a planned migration; `init-db` is not a general migration command.
+It creates schema version 5 in an empty compatible schema and preserves an existing current application database. It refuses incompatible schemas rather than overwriting tables. Future schema upgrades need a planned migration; `init-db` is not a general migration command.
 
 Create the first administrator from a trusted operator shell:
 
@@ -82,7 +82,7 @@ A successful readiness response confirms database connectivity and schema compat
 
 ## Upgrade an existing PostgreSQL installation
 
-This version requires schema 4. Before upgrading a schema-2 or schema-3 installation, take a PostgreSQL backup and verify that it can be restored. Stop application activity and use a maintenance window; old code must not continue writing while the migration runs.
+This version requires schema 5. Before upgrading a schema-2, schema-3, or schema-4 installation, take a PostgreSQL backup and verify that it can be restored. Stop application activity and use a maintenance window; old code must not continue writing while the migration runs.
 
 Run the new image's management command against the intended database:
 
@@ -90,7 +90,7 @@ Run the new image's management command against the intended database:
 python app_v3.py migrate-db
 ```
 
-The migration creates the academic and pilot tables and adds nullable/defaulted columns in one transaction. It preserves account IDs, credentials, attendance and audit history. Repeating the command on schema 4 makes no changes. Existing sessions remain unmapped until an administrator assigns them.
+The migration creates missing academic/pilot tables and adds nullable/defaulted columns (including `login_sessions.credential_id`) in one transaction. It preserves account IDs, credentials, attendance and audit history. Repeating the command on schema 5 makes no changes. Existing sessions remain unmapped until an administrator assigns them.
 
 Start the new application only after migration succeeds, then check `/ready`, sign-in and historical attendance before creating courses. Keep the backup until those checks pass. A rollback requires the matching database backup and application version; redeploying older code alone is insufficient.
 
@@ -98,7 +98,7 @@ Do not replace the regular pre-deploy initialization command with an unattended 
 
 ## Import an existing SQLite database
 
-The importer accepts a v3 SQLite database at schema version 4 and an empty PostgreSQL destination. First:
+The importer accepts a v3 SQLite database at schema version 5 and an empty PostgreSQL destination. First:
 
 1. Stop both source and destination applications.
 2. Keep a verified backup of the source.

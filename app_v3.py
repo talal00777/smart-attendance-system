@@ -7,12 +7,14 @@ import re
 from pathlib import Path
 import sqlite3
 import sys
+import threading
 import time
 from urllib.parse import urlsplit
 
 from flask import Flask, g, jsonify, render_template, request
 from werkzeug.exceptions import HTTPException
 
+from attendance.v3.audit_events import OPERATOR_CREDENTIAL_RECOVERY
 from attendance.v3.auth import auth, create_user, invite_user
 from attendance.v3.attendance import attendance_api
 from attendance.v3.common import ApiError, audit, now, parse_trusted_proxies, prune_ephemeral_rows
@@ -57,6 +59,12 @@ def create_app(test_config=None):
         REDEEM_RATE_LIMIT=int(os.environ.get('ATTENDANCE_REDEEM_RATE_LIMIT', '30')),
         QR_RATE_LIMIT=int(os.environ.get('ATTENDANCE_QR_RATE_LIMIT', '60')),
         REVIEW_RATE_LIMIT=int(os.environ.get('ATTENDANCE_REVIEW_RATE_LIMIT', '30')),
+        EXPORT_RATE_LIMIT=int(os.environ.get('ATTENDANCE_EXPORT_RATE_LIMIT', '15')),
+        EXPORT_MAX_CONCURRENT=int(os.environ.get('ATTENDANCE_EXPORT_MAX_CONCURRENT', '2')),
+        EXPORT_MAX_STUDENTS=int(os.environ.get('ATTENDANCE_EXPORT_MAX_STUDENTS', '500')),
+        EXPORT_MAX_SESSIONS=int(os.environ.get('ATTENDANCE_EXPORT_MAX_SESSIONS', '100')),
+        EXPORT_MAX_CELLS=int(os.environ.get('ATTENDANCE_EXPORT_MAX_CELLS', '25000')),
+        EXPORT_MAX_ROWS=int(os.environ.get('ATTENDANCE_EXPORT_MAX_ROWS', '1000')),
         MAX_CONTENT_LENGTH=32768,
         DATABASE_URL=os.environ.get('ATTENDANCE_DATABASE_URL'),
         ENVIRONMENT=default_env,
@@ -87,6 +95,13 @@ def create_app(test_config=None):
                 'AUTH_RATE_LIMIT', 'ACCOUNT_AUTH_RATE_LIMIT', 'REDEEM_RATE_LIMIT', 'QR_RATE_LIMIT', 'REVIEW_RATE_LIMIT'):
         if app.config[key] <= 0:
             raise ValueError(f'{key} must be positive.')
+    for key in ('EXPORT_RATE_LIMIT', 'EXPORT_MAX_CONCURRENT', 'EXPORT_MAX_STUDENTS',
+                'EXPORT_MAX_SESSIONS', 'EXPORT_MAX_CELLS', 'EXPORT_MAX_ROWS'):
+        val = app.config[key]
+        if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+            raise ValueError(f'{key} must be a positive integer.')
+    app.extensions['export_semaphore'] = threading.BoundedSemaphore(app.config['EXPORT_MAX_CONCURRENT'])
+    app.extensions['_export_semaphore_limit'] = app.config['EXPORT_MAX_CONCURRENT']
     if not 60 <= app.config['INVITATION_TTL_SECONDS'] <= 259200:
         raise ValueError('INVITATION_TTL_SECONDS must be between 60 and 259200.')
     if app.config['AUTO_PRUNE_INTERVAL'] < 0:
@@ -200,6 +215,7 @@ def create_app(test_config=None):
     @app.get('/verify')
     @app.get('/courses')
     @app.get('/courses/<offering_id>')
+    @app.get('/courses/<offering_id>/overview')
     @app.get('/sessions')
     @app.get('/sessions/<session_id>')
     @app.get('/exports')
@@ -224,7 +240,7 @@ def create_app(test_config=None):
         if app.config['DATABASE_URL']:
             try:
                 with read_snapshot() as probe:
-                    if [r[0] for r in probe.execute('SELECT version FROM v3_metadata')] != [4]:
+                    if [r[0] for r in probe.execute('SELECT version FROM v3_metadata')] != [5]:
                         raise sqlite3.DatabaseError('Incompatible schema')
                     probe.execute('SELECT archived_at,offering_id,held_on,boundary_zone FROM class_sessions LIMIT 0')
                     probe.execute('SELECT offering_id,user_id FROM course_enrolments LIMIT 0')
@@ -234,14 +250,15 @@ def create_app(test_config=None):
                     probe.execute('SELECT label,last_used_at FROM credentials LIMIT 0')
                     probe.execute('SELECT purpose FROM invitations LIMIT 0')
                     probe.execute('SELECT issued_at FROM auth_challenges LIMIT 0')
+                    probe.execute('SELECT credential_id FROM login_sessions LIMIT 0')
             except sqlite3.DatabaseError:
                 return jsonify({'status': 'unavailable', 'message': 'Database unavailable or schema upgrade required.'}), 503
-            return jsonify({'status': 'ready', 'mode': 'v3-postgresql-candidate', 'schema_version': 4})
+            return jsonify({'status': 'ready', 'mode': 'v3-postgresql-candidate', 'schema_version': 5})
         # A readiness probe must not create a missing database.
         path = Path(app.config['V3_DATABASE']).resolve()
         try:
             with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=1)) as probe:
-                if probe.execute('SELECT version FROM v3_metadata').fetchall() != [(4,)]:
+                if probe.execute('SELECT version FROM v3_metadata').fetchall() != [(5,)]:
                     raise sqlite3.DatabaseError('Incompatible schema')
                 probe.execute('SELECT archived_at,offering_id,held_on,boundary_zone FROM class_sessions LIMIT 0')
                 probe.execute('SELECT offering_id,user_id FROM course_enrolments LIMIT 0')
@@ -251,9 +268,10 @@ def create_app(test_config=None):
                 probe.execute('SELECT label,last_used_at FROM credentials LIMIT 0')
                 probe.execute('SELECT purpose FROM invitations LIMIT 0')
                 probe.execute('SELECT issued_at FROM auth_challenges LIMIT 0')
+                probe.execute('SELECT credential_id FROM login_sessions LIMIT 0')
         except (OSError, sqlite3.DatabaseError):
             return jsonify({'status': 'unavailable', 'message': 'Database unavailable or schema upgrade required.'}), 503
-        return jsonify({'status': 'ready', 'mode': 'v3-local-prototype', 'schema_version': 4})
+        return jsonify({'status': 'ready', 'mode': 'v3-local-prototype', 'schema_version': 5})
 
     return app
 
@@ -279,9 +297,9 @@ def main():
         elif args.command == 'migrate-db':
             backup = migrate()
             if app.config['DATABASE_URL']:
-                print('PostgreSQL schema 4 ready. Existing application records preserved.')
+                print('PostgreSQL schema 5 ready. Existing application records preserved.')
             else:
-                print(f'Schema 4 ready. Backup: {backup}' if backup else 'Schema 4 already current; no changes made.')
+                print(f'Schema 5 ready. Backup: {backup}' if backup else 'Schema 5 already current; no changes made.')
         elif args.command == 'create-user':
             if not all((args.reference, args.name, args.role)):
                 parser.error('create-user requires --reference, --name and --role')
@@ -297,13 +315,13 @@ def main():
                     parser.error('Active user reference not found')
                 lock_resource(db, 'user', user['id'])
                 stamp = now()
-                db.execute('UPDATE credentials SET revoked=1 WHERE user_id=?', (user['id'],))
+                db.execute('UPDATE credentials SET revoked=1,revoked_at=COALESCE(revoked_at,?) WHERE user_id=? AND revoked=0', (stamp, user['id']))
                 db.execute('UPDATE login_sessions SET expires_at=CASE WHEN expires_at<? THEN expires_at ELSE ? END WHERE user_id=?',
                            (stamp, stamp, user['id']))
                 db.execute('UPDATE auth_challenges SET used=1 WHERE user_id=?', (user['id'],))
                 db.execute("UPDATE attempts SET status='CANCELLED',outcome='VERIFICATION_FAILED',review_required=1 WHERE user_id=? AND status='OPEN'", (user['id'],))
                 invitation = invite_user(db, user['id'], purpose='recovery', stamp=stamp)
-                audit(db, None, 'OPERATOR_CREDENTIAL_RECOVERY', user['id'], {'reason': args.reason[:300]}, stamp=stamp)
+                audit(db, None, OPERATOR_CREDENTIAL_RECOVERY, user['id'], {'reason': args.reason[:300]}, stamp=stamp)
             print(f'Replacement single-use invitation (15 minutes): {invitation}')
         elif args.command == 'demo':
             if app.config['ENVIRONMENT'] == 'production':

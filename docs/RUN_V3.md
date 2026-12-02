@@ -102,7 +102,7 @@ Stop the backend using the database before upgrading. For the default local data
 .\.venv\Scripts\python.exe app_v3.py run
 ```
 
-Migration upgrades schema 1, 2 or 3 to 4 in a transaction and creates a SQLite backup beside the selected database. Running it on schema 4 makes no changes. Backups contain account and attendance data and should remain private.
+Migration upgrades schema 1, 2, 3, or 4 to 5 in a transaction and creates a SQLite backup beside the selected database. Running it on schema 5 makes no changes. Backups contain account and attendance data and should remain private.
 
 For another database, set `ATTENDANCE_V3_DATABASE` to its exact path before running the command. Preserve the matching `ATTENDANCE_ORIGIN` when restarting, because passkeys belong to that hostname. Do not use the legacy entry point for this upgrade.
 
