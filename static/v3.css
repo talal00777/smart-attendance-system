@@ -197,10 +197,19 @@ body {
   padding: 28px 30px;
 }
 
-.auth-block:first-child {
+.auth-block:first-of-type {
   border-left-color: var(--forest);
   background: var(--buttercream);
   border-color: var(--gold);
+}
+
+#login-passkey-retry,
+#register-passkey-retry {
+  margin-top: 12px;
+}
+
+#browser-compat-warning {
+  margin: 0;
 }
 
 /* Left-rail authenticated workspace shell */
