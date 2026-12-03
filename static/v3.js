@@ -225,6 +225,25 @@ function credentialJSON(credential) {
     clientExtensionResults,
   };
 }
+function safeDiagToken(value, fallback = 'UnknownError') {
+  const cleaned = String(value || '').replace(/[^A-Za-z0-9_:-]/g, '').slice(0, 48);
+  return cleaned || fallback;
+}
+function reportClientDiagnostic(phase, code, detail = '', elapsedMs = undefined) {
+  try {
+    const payload = { phase, code: safeDiagToken(code) };
+    if (detail) payload.detail = safeDiagToken(detail, 'detail');
+    if (Number.isFinite(elapsedMs) && elapsedMs >= 0) payload.elapsed_ms = Math.min(Math.round(elapsedMs), 600000);
+    fetch('/api/v3/diagnostics/client-error', {
+      method: 'POST',
+      credentials: 'same-origin',
+      cache: 'no-store',
+      keepalive: true,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }).catch(() => {});
+  } catch { /* Never let diagnostic reporting affect user flows. */ }
+}
 async function deviceVerify(options, registration = false) {
   if (!window.PublicKeyCredential || !navigator.credentials) throw new Error('This browser needs a secure origin and passkey support.');
   const started = performance.now();
@@ -234,8 +253,10 @@ async function deviceVerify(options, registration = false) {
       ? await navigator.credentials.create({ publicKey: publicKey(options) })
       : await navigator.credentials.get({ publicKey: publicKey(options) });
   } catch (error) {
-    const wrapped = new Error(passkeyFailure(error, registration, performance.now() - started, options.timeout || 60000));
+    const elapsed = performance.now() - started;
+    const wrapped = new Error(passkeyFailure(error, registration, elapsed, options.timeout || 60000));
     wrapped.passkeyErrorName = error?.name || '';
+    wrapped.passkeyElapsedMs = Math.round(elapsed);
     throw wrapped;
   }
   return credentialJSON(credential);
@@ -277,9 +298,11 @@ $('#login').addEventListener('click', async () => {
       if (error?.passkeyErrorName === 'NotAllowedError' && performance.now() < expiresAtMs && $('#login-passkey-retry')) {
         pendingLogin = { challenge_id, options, expiresAtMs };
         $('#login-passkey-retry').hidden = false;
+        reportClientDiagnostic('login', 'NotAllowedError', 'fallback_shown', error.passkeyElapsedMs);
         notice(`${error.message} If your browser needs a direct tap, select "Continue sign-in" below.`, true, true);
         return;
       }
+      if (error?.passkeyErrorName) reportClientDiagnostic('login', error.passkeyErrorName, 'failed', error.passkeyElapsedMs);
       throw error;
     }
   } catch (error) { noticeError(error); }
@@ -290,6 +313,7 @@ $('#continue-login-passkey')?.addEventListener('click', async () => {
   const flow = pendingLogin;
   if (performance.now() >= flow.expiresAtMs) {
     clearPendingLogin();
+    reportClientDiagnostic('login', 'ChallengeExpired', 'fallback_expired');
     notice('The 60-second sign-in challenge expired. Tap "Sign in" again.', true);
     return;
   }
@@ -299,9 +323,11 @@ $('#continue-login-passkey')?.addEventListener('click', async () => {
     const credential = await deviceVerify(flow.options);
     clearPendingLogin();
     await api('/auth/login/complete', { challenge_id: flow.challenge_id, credential });
+    reportClientDiagnostic('login', 'Recovered', 'fallback_succeeded');
     notice('Signed in securely.');
     await boot();
   } catch (error) {
+    if (error?.passkeyErrorName) reportClientDiagnostic('login', error.passkeyErrorName, 'fallback_failed', error.passkeyElapsedMs);
     if (error?.passkeyErrorName !== 'NotAllowedError' || performance.now() >= flow.expiresAtMs) clearPendingLogin();
     noticeError(error);
   } finally { btn.disabled = false; }
@@ -322,9 +348,11 @@ bind('#register-form', async form => {
     if (error?.passkeyErrorName === 'NotAllowedError' && performance.now() < expiresAtMs && $('#register-passkey-retry')) {
       pendingRegister = { challenge_id, options, label: values.label || '', expiresAtMs, form };
       $('#register-passkey-retry').hidden = false;
+      reportClientDiagnostic('register', 'NotAllowedError', 'fallback_shown', error.passkeyElapsedMs);
       notice(`${error.message} If your browser needs a direct tap, select "Continue passkey setup" below.`, true, true);
       return;
     }
+    if (error?.passkeyErrorName) reportClientDiagnostic('register', error.passkeyErrorName, 'failed', error.passkeyElapsedMs);
     throw error;
   }
 });
@@ -333,6 +361,7 @@ $('#continue-register-passkey')?.addEventListener('click', async () => {
   const reg = pendingRegister;
   if (performance.now() >= reg.expiresAtMs) {
     clearPendingRegister();
+    reportClientDiagnostic('register', 'ChallengeExpired', 'fallback_expired');
     notice('The 60-second registration challenge expired. Submit your invitation code again.', true);
     return;
   }
@@ -342,10 +371,12 @@ $('#continue-register-passkey')?.addEventListener('click', async () => {
     const credential = await deviceVerify(reg.options, true);
     clearPendingRegister();
     await api('/auth/register/complete', { challenge_id: reg.challenge_id, credential, label: reg.label });
+    reportClientDiagnostic('register', 'Recovered', 'fallback_succeeded');
     reg.form.reset();
     notice('Passkey registered. Your device verification stays on your device.');
     await boot();
   } catch (error) {
+    if (error?.passkeyErrorName) reportClientDiagnostic('register', error.passkeyErrorName, 'fallback_failed', error.passkeyElapsedMs);
     if (error?.passkeyErrorName !== 'NotAllowedError' || performance.now() >= reg.expiresAtMs) clearPendingRegister();
     noticeError(error);
   } finally { btn.disabled = false; }
@@ -374,9 +405,11 @@ bind('#trial-register-form', async form => {
     if (error?.passkeyErrorName === 'NotAllowedError' && performance.now() < expiresAtMs && $('#trial-passkey-retry')) {
       pendingTrialReg = { challenge_id, options, label: values.label || '', expiresAtMs, form };
       $('#trial-passkey-retry').hidden = false;
+      reportClientDiagnostic('trial_register', 'NotAllowedError', 'fallback_shown', error.passkeyElapsedMs);
       notice('Your browser needs a direct tap to open passkey setup. Select "Continue passkey setup" now.', true, true);
       return;
     }
+    if (error?.passkeyErrorName) reportClientDiagnostic('trial_register', error.passkeyErrorName, 'failed', error.passkeyElapsedMs);
     throw error;
   }
 });
@@ -385,6 +418,7 @@ $('#continue-trial-passkey')?.addEventListener('click', async () => {
   const reg = pendingTrialReg;
   if (performance.now() >= reg.expiresAtMs) {
     clearPendingTrialReg();
+    reportClientDiagnostic('trial_register', 'ChallengeExpired', 'fallback_expired');
     notice('The 60-second registration challenge expired. Tap "Register with passkey" again.', true);
     return;
   }
@@ -395,10 +429,12 @@ $('#continue-trial-passkey')?.addEventListener('click', async () => {
     const credential = await deviceVerify(reg.options, true);
     clearPendingTrialReg();
     await api('/auth/register/complete', { challenge_id: reg.challenge_id, credential, label: reg.label });
+    reportClientDiagnostic('trial_register', 'Recovered', 'fallback_succeeded');
     reg.form.reset();
     notice('Registered and signed in securely.');
     await boot();
   } catch (error) {
+    if (error?.passkeyErrorName) reportClientDiagnostic('trial_register', error.passkeyErrorName, 'fallback_failed', error.passkeyElapsedMs);
     if (error?.passkeyErrorName !== 'NotAllowedError' || performance.now() >= reg.expiresAtMs) clearPendingTrialReg();
     noticeError(error);
   } finally { btn.disabled = false; }
@@ -1027,6 +1063,7 @@ $('#camera').addEventListener('click', async () => {
   } catch (error) {
     stopCamera();
     const errName = error?.name || '';
+    reportClientDiagnostic('camera_open', errName || 'QrScannerError', 'start_failed');
     const msg = (errName === 'UnsupportedBrowserError')
       ? error.message
       : (errName === 'NotAllowedError' || errName === 'PermissionDeniedError')
@@ -1047,17 +1084,31 @@ function requestPosition(options) {
     );
   });
 }
-async function locationSample() {
-  if (!navigator.geolocation) throw new Error('Location is not available in this browser.');
+async function locationSample({ reportTelemetry = false } = {}) {
+  if (!navigator.geolocation) {
+    if (reportTelemetry) reportClientDiagnostic('geolocation', 'Unsupported', 'no_geolocation_api');
+    throw new Error('Location is not available in this browser.');
+  }
+  const started = performance.now();
   try {
     return await requestPosition({ enableHighAccuracy: true, maximumAge: 0, timeout: 12000 });
   } catch (error) {
     if (error?.code === 2 || error?.code === 3) {
       try {
-        return await requestPosition({ enableHighAccuracy: false, maximumAge: 0, timeout: 10000 });
+        const sample = await requestPosition({ enableHighAccuracy: false, maximumAge: 0, timeout: 10000 });
+        if (reportTelemetry) {
+          reportClientDiagnostic('geolocation', `PositionError:${error.code}`, 'network_fallback_ok', performance.now() - started);
+        }
+        return sample;
       } catch (fallbackError) {
+        if (reportTelemetry) {
+          reportClientDiagnostic('geolocation', `PositionError:${fallbackError?.code || error.code}`, 'network_fallback_failed', performance.now() - started);
+        }
         throw new Error(`${locationFailure(fallbackError)} No absence was created.`);
       }
+    }
+    if (reportTelemetry) {
+      reportClientDiagnostic('geolocation', `PositionError:${error?.code || 0}`, 'failed', performance.now() - started);
     }
     throw new Error(`${locationFailure(error)} No absence was created.`);
   }
@@ -1093,7 +1144,7 @@ async function submitCompletion(submission) {
 async function finishWithCredential(attempt, credential) {
   let reportedAccuracy, reachingComplete = false;
   try {
-    const location = await locationSample();
+    const location = await locationSample({ reportTelemetry: true });
     reportedAccuracy = location.accuracy_m;
     lastSubmission = { attemptId: attempt.attempt_id, credential, location, reportedAccuracy, deadline: attempt.deadline };
     reachingComplete = true;
@@ -1109,12 +1160,16 @@ async function handleAttemptError(error, attempt, allowGestureRetry, reachingCom
     && performance.now() < attempt._localDeadlineMs;
   if (canRetryGesture) {
     pendingAttempt = attempt;
+    reportClientDiagnostic('checkpoint_passkey', 'NotAllowedError', 'fallback_shown', error.passkeyElapsedMs);
     notice(message, true);
     $('#attempt-status').textContent = `${message} Your scan is still accepted under the original 60-second limit — tap Continue passkey verification to prompt your device again, or cancel to record it for review.`;
     $('#continue-verify').hidden = false;
     $('#cancel-attempt').hidden = false;
     reveal('#attempt-status');
     return;
+  }
+  if (error?.passkeyErrorName) {
+    reportClientDiagnostic('checkpoint_passkey', error.passkeyErrorName, 'failed', error.passkeyElapsedMs);
   }
   clearPendingAttempt();
   if (error?.state === 'ALREADY_VERIFIED') {
@@ -1182,6 +1237,7 @@ $('#continue-verify')?.addEventListener('click', async () => {
     // Synchronous call inside user click handler preserves transient user activation on Safari/WebKit.
     const credential = await deviceVerify(attempt.options);
     clearPendingAttempt();
+    reportClientDiagnostic('checkpoint_passkey', 'Recovered', 'fallback_succeeded');
     await finishWithCredential(attempt, credential);
   } catch (error) {
     await handleAttemptError(error, attempt, true, false, undefined);
@@ -2563,12 +2619,22 @@ function updateBrowserCompatWarning() {
   let warning = '';
   if (!window.PublicKeyCredential || !navigator.credentials) {
     warning = 'Passkeys are unavailable in this browser. Open this address in Safari (iPhone) or Chrome (Android).';
+    reportClientDiagnostic('browser_compat', 'NoWebAuthn', 'landing_warning');
   } else if (restrictedWebView) {
     warning = 'In-app browsers often block passkeys and camera access. Open this address in Safari (iPhone) or Chrome (Android).';
+    reportClientDiagnostic('browser_compat', 'WebView', 'landing_warning');
   }
   banner.textContent = warning;
   banner.hidden = !warning;
 }
+window.addEventListener('error', event => {
+  reportClientDiagnostic('js_runtime', event?.error?.name || 'WindowError', 'uncaught');
+});
+window.addEventListener('unhandledrejection', event => {
+  const err = event?.reason;
+  if (err?.handledAuth) return;
+  reportClientDiagnostic('js_runtime', err?.name || 'UnhandledRejection', 'promise');
+});
 async function boot() {
   updateBrowserCompatWarning();
   cachedExportSections = {};

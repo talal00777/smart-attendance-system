@@ -9,6 +9,7 @@ import sqlite3
 import sys
 import threading
 import time
+import traceback
 from urllib.parse import urlsplit
 
 from flask import Flask, g, jsonify, render_template, request
@@ -17,7 +18,7 @@ from werkzeug.exceptions import HTTPException
 from attendance.v3.audit_events import OPERATOR_CREDENTIAL_RECOVERY
 from attendance.v3.auth import auth, create_user, invite_user
 from attendance.v3.attendance import attendance_api
-from attendance.v3.common import ApiError, audit, now, parse_trusted_proxies, prune_ephemeral_rows
+from attendance.v3.common import ApiError, audit, body, client_ip, limited, now, parse_trusted_proxies, prune_ephemeral_rows
 from attendance.v3.db import close_db, get_db, initialize, migrate, transaction, read_snapshot, lock_resource
 from attendance.v3.management import management
 from attendance.v3.academics import academics
@@ -32,6 +33,59 @@ def _parse_hosts(raw):
     if not raw:
         return set()
     return {item.strip().lower() for item in str(raw).split(',') if item.strip()}
+
+
+_CLIENT_DIAG_PHASES = frozenset({
+    'trial_register', 'register', 'login', 'checkpoint_scan', 'checkpoint_passkey',
+    'camera_open', 'geolocation', 'browser_compat', 'js_runtime',
+})
+_SAFE_TOKEN_RE = re.compile(r'^[A-Za-z0-9_:-]{1,48}$')
+_SAFE_STATE_RE = re.compile(r'^[A-Z0-9_]{1,40}$')
+
+
+def _utc_now():
+    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+
+
+def _client_family(user_agent):
+    ua = (user_agent or '').lower()
+    if not ua:
+        return 'unknown'
+    if 'iphone' in ua or 'ipad' in ua or 'ipod' in ua:
+        if 'crios/' in ua:
+            return 'ios_chrome'
+        if 'fxios/' in ua:
+            return 'ios_firefox'
+        if 'edgios/' in ua:
+            return 'ios_edge'
+        if 'safari/' in ua and not any(k in ua for k in ('fban', 'fbav', 'instagram', 'line/', 'micromessenger')):
+            return 'ios_safari'
+        return 'ios_webview'
+    if 'android' in ua:
+        if '; wv)' in ua or any(k in ua for k in ('fban', 'fbav', 'instagram', 'line/', 'micromessenger')):
+            return 'android_webview'
+        if 'samsungbrowser/' in ua:
+            return 'android_samsung'
+        if 'firefox/' in ua:
+            return 'android_firefox'
+        if 'edga/' in ua:
+            return 'android_edge'
+        if 'chrome/' in ua:
+            return 'android_chrome'
+        return 'android_other'
+    if 'edg/' in ua:
+        return 'desktop_edge'
+    if 'firefox/' in ua:
+        return 'desktop_firefox'
+    if 'chrome/' in ua:
+        return 'desktop_chrome'
+    if 'safari/' in ua:
+        return 'desktop_safari'
+    return 'other'
+
+
+def _emit_telemetry(record):
+    print(json.dumps(record, separators=(',', ':')), file=sys.stderr, flush=True)
 
 
 def _healthcheck_host_allowed(host, allowed):
@@ -182,13 +236,24 @@ def create_app(test_config=None):
         if app.config.get('TELEMETRY_LOG') and not request.path.startswith('/static/'):
             duration_ms = round((time.perf_counter() - getattr(g, '_started', time.perf_counter())) * 1000, 2)
             record = {
+                'ts': _utc_now(),
                 'event': 'http_request',
                 'method': request.method,
                 'route': request.url_rule.rule if request.url_rule else 'unmatched',
                 'status': response.status_code,
                 'duration_ms': duration_ms,
+                'client': _client_family(request.headers.get('User-Agent')),
             }
-            print(json.dumps(record, separators=(',', ':')), file=sys.stderr, flush=True)
+            if not response.is_streamed and response.is_json:
+                payload = response.get_json(silent=True)
+                if isinstance(payload, dict):
+                    state = payload.get('state')
+                    if isinstance(state, str) and _SAFE_STATE_RE.fullmatch(state):
+                        record['state'] = state
+            reason = getattr(g, '_error_reason', None)
+            if isinstance(reason, str) and _SAFE_TOKEN_RE.fullmatch(reason):
+                record['reason'] = reason
+            _emit_telemetry(record)
         return response
 
     @app.errorhandler(ApiError)
@@ -208,8 +273,59 @@ def create_app(test_config=None):
         return jsonify({'state': 'REQUEST_FAILED', 'message': exc.description}), exc.code
 
     @app.errorhandler(500)
-    def server_error(_exc):
+    def server_error(exc):
+        orig = getattr(exc, 'original_exception', exc)
+        where = ''
+        tb = traceback.extract_tb(orig.__traceback__) if getattr(orig, '__traceback__', None) else []
+        if tb:
+            last = tb[-1]
+            where = f'{Path(last.filename).name}:{last.lineno} in {last.name}'
+        _emit_telemetry({
+            'ts': _utc_now(),
+            'event': 'server_error',
+            'method': request.method,
+            'route': request.url_rule.rule if request.url_rule else 'unmatched',
+            'exception': type(orig).__name__[:60],
+            'where': where,
+            'client': _client_family(request.headers.get('User-Agent')),
+        })
         return jsonify({'state': 'INTERNAL_ERROR', 'message': 'An unexpected server error occurred. Retry shortly; no absence was created.'}), 500
+
+    @app.post('/api/v3/diagnostics/client-error')
+    def client_diagnostic():
+        limited('client-diag', client_ip(), app.config['AUTH_RATE_LIMIT'])
+        data = body()
+        phase = data.get('phase')
+        code = data.get('code')
+        detail = data.get('detail', '')
+        elapsed = data.get('elapsed_ms')
+        if not isinstance(phase, str) or phase not in _CLIENT_DIAG_PHASES:
+            raise ApiError('Invalid diagnostic phase.')
+        if not isinstance(code, str) or not _SAFE_TOKEN_RE.fullmatch(code):
+            raise ApiError('Invalid diagnostic code.')
+        if detail is None:
+            detail = ''
+        if not isinstance(detail, str) or (detail and not _SAFE_TOKEN_RE.fullmatch(detail)):
+            raise ApiError('Invalid diagnostic detail.')
+        if elapsed is not None:
+            if isinstance(elapsed, bool) or not isinstance(elapsed, (int, float)) or elapsed < 0:
+                raise ApiError('Invalid elapsed_ms.')
+            elapsed = min(int(round(elapsed)), 600000)
+        if app.config.get('TELEMETRY_LOG'):
+            record = {
+                'ts': _utc_now(),
+                'event': 'client_diagnostic',
+                'phase': phase,
+                'code': code,
+                'client': _client_family(request.headers.get('User-Agent')),
+                'authenticated': bool(request.cookies.get('attendance_session')),
+            }
+            if detail:
+                record['detail'] = detail
+            if elapsed is not None:
+                record['elapsed_ms'] = elapsed
+            _emit_telemetry(record)
+        return ('', 204)
 
     @app.get('/')
     @app.get('/verify')
