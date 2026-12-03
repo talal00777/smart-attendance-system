@@ -47,6 +47,7 @@
 
   <section id="auth-panel" class="landing-forms">
     <div class="auth-stack">
+      <div id="browser-compat-warning" class="notice error" role="alert" hidden></div>
       {% if trial_signup %}
       <article class="auth-block">
         <span class="block-tag">New student</span>
@@ -69,6 +70,9 @@
               <label>Device label (optional)<input name="label" id="device-label" maxlength="80"></label>
               <button class="quiet">Register with invitation</button>
             </form>
+            <div id="register-passkey-retry" class="actions" hidden>
+              <button id="continue-register-passkey" type="button">Continue passkey setup</button>
+            </div>
           </div>
         </details>
       </article>
@@ -77,6 +81,9 @@
         <h2>Sign in with a passkey</h2>
         <p>Use the credential registered to your university account.</p>
         <button id="login">Sign in</button>
+        <div id="login-passkey-retry" class="actions" hidden>
+          <button id="continue-login-passkey" type="button">Continue sign-in</button>
+        </div>
       </article>
       {% else %}
       <article class="auth-block">
@@ -84,6 +91,9 @@
         <h2>Sign in with a passkey</h2>
         <p>Use the credential registered to your university account.</p>
         <button id="login">Sign in</button>
+        <div id="login-passkey-retry" class="actions" hidden>
+          <button id="continue-login-passkey" type="button">Continue sign-in</button>
+        </div>
       </article>
       <article class="auth-block">
         <span class="block-tag">New device</span>
@@ -94,6 +104,9 @@
           <details><summary>Optional device label</summary><div class="details-body"><label>Device label<input name="label" id="device-label" maxlength="80" placeholder="e.g. Android phone or classroom laptop"></label></div></details>
           <button>Register passkey</button>
         </form>
+        <div id="register-passkey-retry" class="actions" hidden>
+          <button id="continue-register-passkey" type="button">Continue passkey setup</button>
+        </div>
       </article>
       {% endif %}
     </div>

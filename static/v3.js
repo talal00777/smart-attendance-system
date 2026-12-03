@@ -141,6 +141,7 @@ function forceSignOut(message = 'Your session ended (signed in elsewhere, expire
 
 const cookie = (name) => document.cookie.split('; ').find(part => part.startsWith(`${name}=`))?.slice(name.length + 1) || '';
 async function api(path, data, signal) {
+  const wasSignedIn = me !== null;
   const response = await fetch(`/api/v3${path}`, {
     method: data === undefined ? 'GET' : 'POST',
     credentials: 'same-origin',
@@ -159,8 +160,8 @@ async function api(path, data, signal) {
     }
   } catch { result = {}; }
   if (!response.ok) {
-    if (response.status === 401 && me !== null && !path.startsWith('/auth/')) {
-      forceSignOut();
+    if (response.status === 401 && wasSignedIn && !path.startsWith('/auth/')) {
+      if (me !== null) forceSignOut();
       const authError = new Error(result.message || 'Session ended.');
       authError.status = 401;
       authError.state = result.state;
@@ -187,7 +188,12 @@ function decode(value) {
   return Uint8Array.from(binary, char => char.charCodeAt(0));
 }
 function encode(buffer) {
-  return btoa(String.fromCharCode(...new Uint8Array(buffer))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 8192) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 function publicKey(options) {
   const result = { ...options, challenge: decode(options.challenge) };
@@ -201,15 +207,22 @@ function credentialJSON(credential) {
   if (!credential) throw new Error('Device verification was cancelled.');
   const response = {};
   for (const key of ['clientDataJSON', 'attestationObject', 'authenticatorData', 'signature', 'userHandle']) {
-    if (credential.response[key]) response[key] = encode(credential.response[key]);
+    const value = credential.response[key];
+    if (value && (key !== 'userHandle' || value.byteLength > 0)) response[key] = encode(value);
   }
-  if (credential.response.getTransports) response.transports = credential.response.getTransports();
+  try {
+    if (typeof credential.response.getTransports === 'function') response.transports = credential.response.getTransports();
+  } catch { /* Optional transport hint not available in all mobile WebKit builds. */ }
+  let clientExtensionResults = {};
+  try {
+    if (typeof credential.getClientExtensionResults === 'function') clientExtensionResults = credential.getClientExtensionResults();
+  } catch { /* Ignore extension-result errors on older browsers. */ }
   return {
     id: credential.id,
     rawId: encode(credential.rawId),
     type: credential.type,
     response,
-    clientExtensionResults: credential.getClientExtensionResults(),
+    clientExtensionResults,
   };
 }
 async function deviceVerify(options, registration = false) {
@@ -239,26 +252,103 @@ function bind(form, handler) {
 }
 
 /* Authentication handlers */
+let pendingLogin = null;
+function clearPendingLogin() {
+  pendingLogin = null;
+  if ($('#login-passkey-retry')) $('#login-passkey-retry').hidden = true;
+}
+let pendingRegister = null;
+function clearPendingRegister() {
+  pendingRegister = null;
+  if ($('#register-passkey-retry')) $('#register-passkey-retry').hidden = true;
+}
 $('#login').addEventListener('click', async () => {
+  clearPendingLogin();
   $('#login').disabled = true;
   try {
     const { challenge_id, options } = await api('/auth/login/options', {});
-    const credential = await deviceVerify(options);
-    await api('/auth/login/complete', { challenge_id, credential });
-    notice('Signed in securely.');
-    await boot();
+    const expiresAtMs = performance.now() + 55000;
+    try {
+      const credential = await deviceVerify(options);
+      await api('/auth/login/complete', { challenge_id, credential });
+      notice('Signed in securely.');
+      await boot();
+    } catch (error) {
+      if (error?.passkeyErrorName === 'NotAllowedError' && performance.now() < expiresAtMs && $('#login-passkey-retry')) {
+        pendingLogin = { challenge_id, options, expiresAtMs };
+        $('#login-passkey-retry').hidden = false;
+        notice(`${error.message} If your browser needs a direct tap, select "Continue sign-in" below.`, true, true);
+        return;
+      }
+      throw error;
+    }
   } catch (error) { noticeError(error); }
   finally { $('#login').disabled = false; }
 });
+$('#continue-login-passkey')?.addEventListener('click', async () => {
+  if (!pendingLogin) return;
+  const flow = pendingLogin;
+  if (performance.now() >= flow.expiresAtMs) {
+    clearPendingLogin();
+    notice('The 60-second sign-in challenge expired. Tap "Sign in" again.', true);
+    return;
+  }
+  const btn = $('#continue-login-passkey');
+  btn.disabled = true;
+  try {
+    const credential = await deviceVerify(flow.options);
+    clearPendingLogin();
+    await api('/auth/login/complete', { challenge_id: flow.challenge_id, credential });
+    notice('Signed in securely.');
+    await boot();
+  } catch (error) {
+    if (error?.passkeyErrorName !== 'NotAllowedError' || performance.now() >= flow.expiresAtMs) clearPendingLogin();
+    noticeError(error);
+  } finally { btn.disabled = false; }
+});
 bind('#register-form', async form => {
+  clearPendingRegister();
   const values = formData(form);
   const { challenge_id, options } = await api('/auth/register/options', { invitation: values.invitation });
+  const expiresAtMs = performance.now() + 55000;
   notice('Complete the device passkey setup now. Registration currently has a 60-second limit; keep this tab open.', false, true);
-  const credential = await deviceVerify(options, true);
-  await api('/auth/register/complete', { challenge_id, credential, label: values.label || '' });
-  form.reset();
-  notice('Passkey registered. Your device verification stays on your device.');
-  await boot();
+  try {
+    const credential = await deviceVerify(options, true);
+    await api('/auth/register/complete', { challenge_id, credential, label: values.label || '' });
+    form.reset();
+    notice('Passkey registered. Your device verification stays on your device.');
+    await boot();
+  } catch (error) {
+    if (error?.passkeyErrorName === 'NotAllowedError' && performance.now() < expiresAtMs && $('#register-passkey-retry')) {
+      pendingRegister = { challenge_id, options, label: values.label || '', expiresAtMs, form };
+      $('#register-passkey-retry').hidden = false;
+      notice(`${error.message} If your browser needs a direct tap, select "Continue passkey setup" below.`, true, true);
+      return;
+    }
+    throw error;
+  }
+});
+$('#continue-register-passkey')?.addEventListener('click', async () => {
+  if (!pendingRegister) return;
+  const reg = pendingRegister;
+  if (performance.now() >= reg.expiresAtMs) {
+    clearPendingRegister();
+    notice('The 60-second registration challenge expired. Submit your invitation code again.', true);
+    return;
+  }
+  const btn = $('#continue-register-passkey');
+  btn.disabled = true;
+  try {
+    const credential = await deviceVerify(reg.options, true);
+    clearPendingRegister();
+    await api('/auth/register/complete', { challenge_id: reg.challenge_id, credential, label: reg.label });
+    reg.form.reset();
+    notice('Passkey registered. Your device verification stays on your device.');
+    await boot();
+  } catch (error) {
+    if (error?.passkeyErrorName !== 'NotAllowedError' || performance.now() >= reg.expiresAtMs) clearPendingRegister();
+    noticeError(error);
+  } finally { btn.disabled = false; }
 });
 let pendingTrialReg = null;
 function clearPendingTrialReg() {
@@ -923,6 +1013,12 @@ $('#stop-camera').addEventListener('click', stopCamera);
 $('#camera').addEventListener('click', async () => {
   try {
     stopCamera();
+    if (!navigator.mediaDevices?.getUserMedia) {
+      throw Object.assign(
+        new Error('Camera access requires Safari on iPhone or Chrome on Android over HTTPS. Open this link in your main browser or ask your instructor for in-person verification.'),
+        { name: 'UnsupportedBrowserError' },
+      );
+    }
     $('#camera-stage').hidden = false;
     $('#stop-camera').hidden = false;
     scanner = new QrScanner($('#camera-view'), result => { if (!processing) verifyCheckpoint(result.data); },
@@ -931,24 +1027,40 @@ $('#camera').addEventListener('click', async () => {
   } catch (error) {
     stopCamera();
     const errName = error?.name || '';
-    const msg = (errName === 'NotAllowedError' || errName === 'PermissionDeniedError')
-      ? 'Camera permission was denied. Allow camera access in your browser settings or ask your instructor for in-person verification.'
-      : (errName === 'NotFoundError' || errName === 'DevicesNotFoundError')
-        ? 'No camera was detected on this device. Ask your instructor for in-person verification.'
-        : `Camera unavailable: ${error.message || error}`;
+    const msg = (errName === 'UnsupportedBrowserError')
+      ? error.message
+      : (errName === 'NotAllowedError' || errName === 'PermissionDeniedError')
+        ? 'Camera permission was denied. Allow camera access in your browser settings or ask your instructor for in-person verification.'
+        : (errName === 'NotFoundError' || errName === 'DevicesNotFoundError')
+          ? 'No camera was detected on this device. Ask your instructor for in-person verification.'
+          : `Camera unavailable: ${error.message || error}`;
     notice(msg, true, true);
   }
 });
 
-function locationSample() {
+function requestPosition(options) {
   return new Promise((resolve, reject) => {
-    if (!navigator.geolocation) return reject(new Error('Location is not available in this browser.'));
     navigator.geolocation.getCurrentPosition(
       position => resolve({ latitude: position.coords.latitude, longitude: position.coords.longitude, accuracy_m: position.coords.accuracy }),
-      error => reject(new Error(`${locationFailure(error)} No absence was created.`)),
-      { enableHighAccuracy: true, maximumAge: 0, timeout: 12000 },
+      reject,
+      options,
     );
   });
+}
+async function locationSample() {
+  if (!navigator.geolocation) throw new Error('Location is not available in this browser.');
+  try {
+    return await requestPosition({ enableHighAccuracy: true, maximumAge: 0, timeout: 12000 });
+  } catch (error) {
+    if (error?.code === 2 || error?.code === 3) {
+      try {
+        return await requestPosition({ enableHighAccuracy: false, maximumAge: 0, timeout: 10000 });
+      } catch (fallbackError) {
+        throw new Error(`${locationFailure(fallbackError)} No absence was created.`);
+      }
+    }
+    throw new Error(`${locationFailure(error)} No absence was created.`);
+  }
 }
 function attendanceLabel(result) {
   if (result.state) return `${result.state.replaceAll('_', ' ')}${result.timing ? ' · ' + result.timing.replaceAll('_', ' ') : ''}`;
@@ -2443,7 +2555,22 @@ bind('#session-form', async form => {
 });
 
 /* Boot & Background Polling */
+function updateBrowserCompatWarning() {
+  const banner = $('#browser-compat-warning');
+  if (!banner) return;
+  const ua = navigator.userAgent || '';
+  const restrictedWebView = /\b(FBAN|FBAV|Instagram|Line\/|MicroMessenger|Snapchat)\b|;\s*wv\)/i.test(ua);
+  let warning = '';
+  if (!window.PublicKeyCredential || !navigator.credentials) {
+    warning = 'Passkeys are unavailable in this browser. Open this address in Safari (iPhone) or Chrome (Android).';
+  } else if (restrictedWebView) {
+    warning = 'In-app browsers often block passkeys and camera access. Open this address in Safari (iPhone) or Chrome (Android).';
+  }
+  banner.textContent = warning;
+  banner.hidden = !warning;
+}
 async function boot() {
+  updateBrowserCompatWarning();
   cachedExportSections = {};
   exportPreviewSequence++;
   try { me = await api('/me'); }
