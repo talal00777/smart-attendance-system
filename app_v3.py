@@ -172,8 +172,8 @@ def create_app(test_config=None):
         response.headers['Permissions-Policy'] = 'camera=(self), geolocation=(self), microphone=()'
         response.headers['Content-Security-Policy'] = (
             "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; "
-            "connect-src 'self'; worker-src 'self' blob:; media-src 'self' blob:; "
-            "frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+            "connect-src 'self'; worker-src 'self' blob:; child-src 'self' blob:; frame-src 'none'; "
+            "media-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
         )
         if app.config['ORIGIN'].startswith('https://'):
             response.headers['Strict-Transport-Security'] = 'max-age=31536000; includeSubDomains'
