@@ -84,6 +84,7 @@ def verify_assertion(db, assertion, challenge, user_id=None, stamp=None, *, retu
             credential_current_sign_count=credential['sign_count'], require_user_verification=True,
         )
     except Exception as exc:
+        g._error_reason = type(exc).__name__[:40]
         raise ApiError('Passkey verification failed. Retry or request help; no absence was created.',
                        400, 'VERIFICATION_FAILED') from exc
     used_at = now() if stamp is None else stamp
@@ -181,6 +182,7 @@ def register_complete():
                 require_user_verification=True,
             )
         except Exception as exc:
+            g._error_reason = type(exc).__name__[:40]
             raise ApiError('Passkey registration could not be verified.', 400, 'VERIFICATION_FAILED') from exc
         stamp = now()
         if stamp >= min(challenge['expires_at'], challenge['invite_expiry']):
