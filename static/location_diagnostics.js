@@ -27,8 +27,16 @@ export function boundaryDiagnostic(sample, boundary) {
     'Local preview using the form values at the time of the click; no attendance was submitted. This sample is not stored or sent to the app server.';
 }
 
-export function locationFailure(error) {
-  if (error?.code === 1) return 'Location permission was denied. Check browser app and website location permissions.';
+export function locationFailure(error, options = {}) {
+  if (error?.code === 1) {
+    const ua = options?.userAgent || '';
+    const isIOS = /iPhone|iPad|iPod/i.test(ua) || (/Macintosh/i.test(ua) && Boolean(options?.hasTouch));
+    if (isIOS && Number.isFinite(options?.elapsedMs) && options.elapsedMs < 200) {
+      const appName = /CriOS\//i.test(ua) ? 'Chrome' : 'Safari Websites';
+      return `Location permission was denied immediately by iOS (no prompt shown). Enable Location Services for ${appName} in iOS Settings (Privacy & Security → Location Services), then retry.`;
+    }
+    return 'Location permission was denied. Check browser app and website location permissions.';
+  }
   if (error?.code === 2) return 'The device could not obtain a location. Check location services and retry where reception is better.';
   if (error?.code === 3) return 'The location request timed out after 12 seconds. Retry where reception is better.';
   return 'The browser could not provide a location. Check location permissions and services.';
