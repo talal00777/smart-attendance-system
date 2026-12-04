@@ -5,7 +5,7 @@ import uuid
 
 from flask import current_app, g
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 
 def get_db():
@@ -110,6 +110,9 @@ def ensure_performance_indexes(db):
         'CREATE INDEX IF NOT EXISTS rate_started ON rate_limits(started_at)',
         'CREATE INDEX IF NOT EXISTS boundary_zone_order ON boundaries(zone_key,created_at DESC)',
         'CREATE INDEX IF NOT EXISTS login_credential ON login_sessions(user_id,credential_id,expires_at)',
+        'CREATE INDEX IF NOT EXISTS programme_level_code ON programmes(level,code,id)',
+        'CREATE INDEX IF NOT EXISTS course_programme ON courses(programme_id,code,id)',
+        'CREATE INDEX IF NOT EXISTS user_programme_role ON users(role,programme_id,active,name,id)',
     ):
         db.execute(statement)
 
@@ -163,11 +166,23 @@ def add_pilot_schema(db):
 def add_session_credential_schema(db):
     """Apply additive Schema 5 login_sessions.credential_id binding for SQLite and PostgreSQL."""
     db.execute('ALTER TABLE login_sessions ADD COLUMN credential_id TEXT REFERENCES credentials(id)')
+    db.execute('CREATE INDEX IF NOT EXISTS login_credential ON login_sessions(user_id,credential_id,expires_at)')
+
+
+def add_programme_schema(db):
+    """Apply additive Schema 6 programmes, levels, and scoped enrolment columns for SQLite and PostgreSQL."""
+    script = Path(__file__).with_name('schema_programmes.sql').read_text(encoding='utf-8')
+    for statement in script.split(';'):
+        if statement.strip():
+            db.execute(statement)
+    db.execute('ALTER TABLE users ADD COLUMN programme_id TEXT REFERENCES programmes(id)')
+    db.execute('ALTER TABLE courses ADD COLUMN programme_id TEXT REFERENCES programmes(id)')
+    db.execute('ALTER TABLE course_enrolments ADD COLUMN cross_programme INTEGER NOT NULL DEFAULT 0 CHECK(cross_programme IN (0,1))')
     ensure_performance_indexes(db)
 
 
 def migrate():
-    """Upgrade an offline v3 database to Schema 5 while preserving all records."""
+    """Upgrade an offline v3 database to Schema 6 while preserving all records."""
     if current_app.config.get('DATABASE_URL'):
         migrate_postgres()
         return None
@@ -183,7 +198,7 @@ def migrate():
         versions = [row[0] for row in db.execute('SELECT version FROM v3_metadata')]
         if versions == [SCHEMA_VERSION]:
             return None
-        if versions not in ([1], [2], [3], [4]):
+        if versions not in ([1], [2], [3], [4], [5]):
             raise ValueError('Unsupported schema version.')
         # A separate read connection snapshots committed data while this writer
         # holds the migration lock. SQLite backup includes committed WAL pages.
@@ -206,6 +221,8 @@ def migrate():
             add_pilot_schema(db)
         if version <= 4:
             add_session_credential_schema(db)
+        if version <= 5:
+            add_programme_schema(db)
         db.execute('ALTER TABLE v3_metadata RENAME TO v3_metadata_previous')
         db.execute(f'CREATE TABLE v3_metadata (version INTEGER PRIMARY KEY CHECK(version={SCHEMA_VERSION}))')
         db.execute('INSERT INTO v3_metadata VALUES(?)', (SCHEMA_VERSION,))
@@ -218,7 +235,7 @@ def migrate():
 
 
 def initialize_postgres():
-    """Initialize PostgreSQL schema 5, rejecting incompatible existing tables."""
+    """Initialize PostgreSQL schema 6, rejecting incompatible existing tables."""
     with transaction() as db:
         lock_resource(db, 'migration', 'schema')
         tables = {r[0] for r in db.execute("SELECT tablename FROM pg_tables WHERE schemaname=current_schema()")}
@@ -239,16 +256,19 @@ def migrate_postgres():
         versions = [row[0] for row in db.execute('SELECT version FROM v3_metadata')]
         if versions == [SCHEMA_VERSION]:
             return
-        if versions not in ([2], [3], [4]):
+        if versions not in ([2], [3], [4], [5]):
             raise ValueError('Unsupported PostgreSQL schema version.')
         version = versions[0]
-        db.execute('LOCK TABLE class_sessions, boundaries, credentials, invitations, login_sessions IN ACCESS EXCLUSIVE MODE')
+        db.execute('LOCK TABLE class_sessions, boundaries, credentials, invitations, login_sessions, users IN ACCESS EXCLUSIVE MODE')
         if version <= 2:
             add_course_schema(db)
         if version <= 3:
             add_pilot_schema(db)
         if version <= 4:
             add_session_credential_schema(db)
+        if version <= 5:
+            db.execute('LOCK TABLE courses, course_enrolments IN ACCESS EXCLUSIVE MODE')
+            add_programme_schema(db)
         db.execute('ALTER TABLE v3_metadata RENAME TO v3_metadata_previous')
         db.execute(f'CREATE TABLE v3_metadata (version INTEGER PRIMARY KEY CHECK(version={SCHEMA_VERSION}))')
         db.execute('INSERT INTO v3_metadata VALUES(?)', (SCHEMA_VERSION,))

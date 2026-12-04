@@ -1,6 +1,31 @@
+const PROGRAMME_LEVELS = ['Foundation', 'Diploma', 'BSc', 'BA', 'MSc', 'MA', 'PhD'];
+
 export function createAcademicWorkspace({ api, el, field, action, pageControls, notice, noticeError, confirmAction, user, navigate, onCourseReady, onOverviewReady }) {
   const root = document.querySelector('#academic-panel');
   let generation = 0;
+
+  function programmeLabel(item) {
+    return item?.programme_code ? `${item.programme_level} · ${item.programme_code}` : '';
+  }
+
+  function levelSelect(name, label, { blank = false, value = '' } = {}) {
+    const select = el('select');
+    select.name = name;
+    select.required = !blank;
+    select.setAttribute('aria-label', label);
+    if (blank) {
+      const opt = el('option', 'All levels');
+      opt.value = '';
+      select.append(opt);
+    }
+    for (const lvl of PROGRAMME_LEVELS) {
+      const opt = el('option', lvl);
+      opt.value = lvl;
+      select.append(opt);
+    }
+    if (value) select.value = value;
+    return { node: select, label: field(label, select) };
+  }
 
   function input(name, label, type = 'text') {
     const node = el('input');
@@ -34,7 +59,7 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
     return { card, element, button };
   }
 
-  async function picker(container, path, key, label, describe, { value = '', blank = false, changed } = {}) {
+  async function picker(container, path, key, label, describe, { value = '', blank = false, blankLabel = '', extraOptions = [], changed } = {}) {
     const select = el('select');
     select.name = key;
     select.required = !blank;
@@ -58,10 +83,15 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
       if (!append) {
         const selected = select.selectedOptions[0]?.cloneNode(true);
         select.replaceChildren();
-        const defaultOpt = el('option', blank ? 'All semesters' : 'Choose…');
+        const defaultOpt = el('option', blank ? (blankLabel || 'All semesters') : 'Choose…');
         defaultOpt.value = '';
         select.append(defaultOpt);
-        if (selected?.value) select.append(selected);
+        for (const [optVal, optLabel] of extraOptions) {
+          const extra = el('option', optLabel);
+          extra.value = optVal;
+          select.append(extra);
+        }
+        if (selected?.value && ![...select.options].some(o => o.value === selected.value)) select.append(selected);
       }
       for (const item of items) {
         if (![...select.options].some(option => option.value === item.id)) {
@@ -102,6 +132,8 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
     const ticket = ++generation;
     root.replaceChildren();
     const state = {
+      level: query.level || '',
+      programme: query.programme || '',
       semester: query.semester || '',
       scope: query.scope || 'active',
       q: query.q || '',
@@ -113,9 +145,24 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
     filterCard.append(controls);
     root.append(filterCard);
 
+    const lvl = levelSelect('level', 'Degree level', { blank: true, value: state.level });
+    controls.append(lvl.label);
+    lvl.node.addEventListener('change', () => navigate(courseQueryUrl({ ...state, level: lvl.node.value, programme: '', offset: 0 })).catch(noticeError));
+
+    const progPath = state.level ? `/programmes?scope=all&level=${encodeURIComponent(state.level)}` : '/programmes?scope=all';
+    await picker(controls, progPath, 'programmes', 'Programme', p => `${p.level} · ${p.code} — ${p.name}`, {
+      value: state.programme,
+      blank: true,
+      blankLabel: 'All programmes',
+      extraOptions: user.role === 'admin' ? [['unassigned', 'Unassigned courses']] : [],
+      changed: programme => navigate(courseQueryUrl({ ...state, programme, offset: 0 })),
+    });
+    if (ticket !== generation) return;
+
     await picker(controls, '/semesters', 'semesters', 'Semester', s => s.label, {
       value: state.semester,
       blank: true,
+      blankLabel: 'All semesters',
       changed: semester => navigate(courseQueryUrl({ ...state, semester, offset: 0 })),
     });
     if (ticket !== generation) return;
@@ -135,7 +182,7 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
     search.type = 'search';
     search.value = state.q;
     search.maxLength = 120;
-    search.placeholder = 'Code, title or section';
+    search.placeholder = 'Code, title, section or programme';
     const searchBtn = el('button', 'Search courses', 'quiet');
     searchBtn.type = 'submit';
     controls.append(field('Find a course or section', search), searchBtn);
@@ -144,7 +191,16 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
       navigate(courseQueryUrl({ ...state, q: search.value, offset: 0 })).catch(noticeError);
     });
 
-    const result = await api(`/offerings?limit=12&offset=${state.offset}&scope=${encodeURIComponent(state.scope)}&semester_id=${encodeURIComponent(state.semester)}&q=${encodeURIComponent(state.q)}`);
+    const qs = new URLSearchParams({
+      limit: '12',
+      offset: String(state.offset),
+      scope: state.scope,
+      semester_id: state.semester,
+      programme_id: state.programme,
+      level: state.level,
+      q: state.q,
+    });
+    const result = await api(`/offerings?${qs}`);
     if (ticket !== generation) return;
 
     const cards = el('div', undefined, 'grid two');
@@ -152,8 +208,9 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
     for (const o of result.offerings) {
       const card = el('article', undefined, 'card session-card');
       const cardMeta = `${o.summary.sessions} ${o.summary.sessions === 1 ? 'class session' : 'class sessions'}`;
+      const prog = programmeLabel(o);
       card.append(
-        el('span', o.semester_label, 'step'),
+        el('span', prog ? `${prog} · ${o.semester_label}` : o.semester_label, 'step'),
         el('h3', `${o.code} · ${o.title}`),
         el('p', `Section ${o.section}`, 'session-meta'),
         el('p', cardMeta),
@@ -200,8 +257,9 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
       `Classes: ${o.summary.sessions}`,
       ...(user.role !== 'student' && o.active_students !== undefined && o.active_students !== null ? [`Active students: ${o.active_students}`] : []),
     ].join(' · ');
+    const prog = programmeLabel(o);
     headerCard.append(
-      el('span', `${o.semester_label} · Section ${o.section}`, 'step'),
+      el('span', `${prog ? prog + ' · ' : ''}${o.semester_label} · Section ${o.section}`, 'step'),
       el('p', overviewMeta, 'session-meta'),
     );
     if (o.archived) {
@@ -247,6 +305,11 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
   async function renderCourseRosterTab(o, ticket) {
     const card = el('article', undefined, 'card card-stack');
     card.append(el('h2', 'Course roster'));
+    const prog = programmeLabel(o);
+    if (prog) {
+      card.append(el('p', `Scoped to ${prog} · Section ${o.section}. Students from other programmes or other sections of this course are separated automatically.`, 'session-meta'));
+    }
+    let reloadEligible = null;
     if (o.can_manage && !o.archived) {
       const enrolRow = el('div', undefined, 'form-row');
       const reference = el('input');
@@ -256,6 +319,7 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
         reference.value = '';
         notice('Student enrolled. New class sessions will include this student.');
         await loadRoster();
+        if (reloadEligible) await reloadEligible();
       }));
       if (user.role === 'admin') {
         enrolRow.append(action('Enrol all registered students', async () => {
@@ -276,6 +340,46 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
       }
       card.append(enrolRow);
 
+      const eligibleDetails = el('details');
+      eligibleDetails.append(el('summary', prog ? `Browse eligible ${prog} students` : 'Browse eligible unassigned students'));
+      const eligibleBody = el('div', undefined, 'details-body stack');
+      const eligibleForm = el('form', undefined, 'form-row');
+      const eligibleSearch = el('input');
+      eligibleSearch.type = 'search';
+      eligibleSearch.placeholder = 'Filter eligible cohort by name or reference';
+      const eligibleBtn = el('button', 'Filter cohort', 'quiet');
+      eligibleBtn.type = 'submit';
+      eligibleForm.append(field('Find eligible student', eligibleSearch), eligibleBtn);
+      const eligibleList = el('div');
+      eligibleBody.append(eligibleForm, eligibleList);
+      eligibleDetails.append(eligibleBody);
+      card.append(eligibleDetails);
+
+      reloadEligible = async (offset = 0) => {
+        if (!eligibleDetails.open) return;
+        const res = await api(`/offerings/${o.id}/eligible-students?limit=25&offset=${offset}&q=${encodeURIComponent(eligibleSearch.value)}`);
+        if (ticket !== generation) return;
+        eligibleList.replaceChildren();
+        for (const s of res.students) {
+          const row = el('div', undefined, 'cohort-entry');
+          const tag = s.programme_code ? `${s.programme_level} · ${s.programme_code}` : 'Unassigned';
+          row.append(
+            el('span', `${s.name} (${s.reference}) · ${tag}`),
+            action('Enrol', async () => {
+              await api(`/offerings/${o.id}/enrol`, { reference: s.reference });
+              notice(`Enrolled ${s.reference}.`);
+              await loadRoster();
+              await reloadEligible(offset);
+            }, 'quiet'),
+          );
+          eligibleList.append(row);
+        }
+        if (!res.students.length) eligibleList.append(el('p', 'No eligible students remaining in this cohort.'));
+        eligibleList.append(pageControls(res.page, reloadEligible, 'eligible students'));
+      };
+      eligibleForm.addEventListener('submit', e => { e.preventDefault(); reloadEligible(0).catch(noticeError); });
+      eligibleDetails.addEventListener('toggle', () => { if (eligibleDetails.open) reloadEligible(0).catch(noticeError); });
+
       const bulkDetails = el('details');
       bulkDetails.append(el('summary', 'Bulk enrol students (CSV)'));
       const bulkBody = el('div', undefined, 'details-body stack');
@@ -285,11 +389,45 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
       bulkBody.append(field('Student references CSV', bulkArea), action('Bulk enrol in course', async () => {
         const res = await api(`/offerings/${o.id}/enrol/bulk`, { csv: bulkArea.value });
         bulkArea.value = '';
-        notice(`Enrolled ${res.enrolled.length} student(s).${res.missing.length ? ' Not found: ' + res.missing.join(', ') : ''}`);
+        const parts = [`Enrolled ${res.enrolled.length} student(s).`];
+        if (res.missing?.length) parts.push('Not found: ' + res.missing.join(', ') + '.');
+        if (res.rejected?.length) {
+          parts.push('Rejected: ' + res.rejected.map(r => `${r.reference} (${r.code})`).join(', ') + '.');
+        }
+        notice(parts.join(' '), Boolean(res.rejected?.length && !res.enrolled.length));
         await loadRoster();
+        if (reloadEligible) await reloadEligible();
       }));
       bulkDetails.append(bulkBody);
       card.append(bulkDetails);
+
+      if (user.role === 'admin' && o.programme_id) {
+        const overrideDetails = el('details');
+        overrideDetails.append(el('summary', 'Cross-programme elective override (Admin)'));
+        const overrideBody = el('div', undefined, 'details-body stack');
+        const ovRef = el('input');
+        ovRef.placeholder = 'Student reference';
+        const ovReason = el('input');
+        ovReason.maxLength = 300;
+        ovReason.placeholder = 'Reason (e.g. Approved elective)';
+        overrideBody.append(
+          field('Student reference', ovRef),
+          field('Override reason', ovReason),
+          action('Enrol with cross-programme override', async () => {
+            await api(`/offerings/${o.id}/enrol`, {
+              reference: ovRef.value,
+              allow_cross_programme: true,
+              override_reason: ovReason.value,
+            });
+            ovRef.value = '';
+            ovReason.value = '';
+            notice('Cross-programme elective enrolment approved and audited.');
+            await loadRoster();
+          }, 'quiet'),
+        );
+        overrideDetails.append(overrideBody);
+        card.append(overrideDetails);
+      }
     }
 
     const filterForm = el('form', undefined, 'form-row');
@@ -312,12 +450,15 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
       list.replaceChildren();
       for (const student of result.students) {
         const row = el('div', undefined, 'roster-entry');
-        row.append(el('span', `${student.name} (${student.reference}) · ${student.active ? 'Enrolled' : 'Withdrawn'}${student.account_active ? '' : ' · Account inactive'}`));
+        const stuProg = student.programme_code ? ` · ${student.programme_level} ${student.programme_code}` : '';
+        const crossTag = student.cross_programme ? ' · Cross-programme elective' : '';
+        row.append(el('span', `${student.name} (${student.reference})${stuProg} · ${student.active ? 'Enrolled' : 'Withdrawn'}${crossTag}${student.account_active ? '' : ' · Account inactive'}`));
         if (o.can_manage && !o.archived) {
           row.append(action(student.active ? 'Withdraw from course' : 'Re-enrol', async () => {
             if (!await confirmAction('Update membership for future sessions? Existing session records will stay unchanged.')) return;
             await api(`/offerings/${o.id}/enrol`, { reference: student.reference, active: !student.active });
             await loadRoster(offset);
+            if (reloadEligible) await reloadEligible();
           }, 'quiet'));
         }
         list.append(row);
@@ -493,6 +634,18 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
     const topGrid = el('div', undefined, 'grid two');
     root.append(topGrid);
 
+    const progForm = formCard('Create programme', 'Create programme', async (values, formEl) => {
+      await api('/programmes', values);
+      formEl.reset();
+      await renderAdminAcademics();
+      notice('Programme created.');
+    }, topGrid);
+    const progCode = input('code', 'Programme code (e.g. CS, CSE)');
+    progCode.node.maxLength = 30;
+    const progName = input('name', 'Programme name');
+    const progLevel = levelSelect('level', 'Degree level', { value: 'BSc' });
+    progForm.element.append(progCode.label, progName.label, progLevel.label, progForm.button);
+
     const semester = formCard('Create semester', 'Create semester', async (values, formEl) => {
       await api('/semesters', values);
       formEl.reset();
@@ -504,13 +657,24 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
     }
     semester.element.append(semester.button);
 
+    const midGrid = el('div', undefined, 'grid two');
+    root.append(midGrid);
+
     const course = formCard('Create catalogue course', 'Create course', async (values, formEl) => {
-      await api('/courses', values);
+      const payload = { code: values.code, title: values.title };
+      if (values.programmes) payload.programme_id = values.programmes;
+      await api('/courses', payload);
       formEl.reset();
       await renderAdminAcademics();
       notice('Course created.');
-    }, topGrid);
-    course.element.append(input('code', 'Course code').label, input('title', 'Course title').label, course.button);
+    }, midGrid);
+    course.element.append(input('code', 'Course code').label, input('title', 'Course title').label);
+    await picker(course.element, '/programmes?scope=active', 'programmes', 'Course programme & level', p => `${p.level} · ${p.code} — ${p.name}`, {
+      blank: true,
+      blankLabel: 'Unassigned (optional)',
+    });
+    if (ticket !== generation) return;
+    course.element.append(course.button);
 
     const offer = formCard('Offer a course this semester', 'Create offering', async values => {
       const result = await api('/offerings', {
@@ -521,10 +685,10 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
       });
       notice('Course offering created. Enrol its students under Course roster.');
       await navigate(`/courses/${encodeURIComponent(result.id)}`);
-    }, root);
+    }, midGrid);
     await picker(offer.element, '/semesters', 'semesters', 'Offering semester', s => `${s.label}${s.archived_at ? ' (archived)' : ''}`);
     if (ticket !== generation) return;
-    await picker(offer.element, '/courses', 'courses', 'Catalogue course', c => `${c.code} · ${c.title}${c.archived_at ? ' (archived)' : ''}`);
+    await picker(offer.element, '/courses', 'courses', 'Catalogue course', c => `${c.code} · ${c.title}${c.programme_code ? ` (${c.programme_level} ${c.programme_code})` : ''}${c.archived_at ? ' (archived)' : ''}`);
     if (ticket !== generation) return;
     await picker(offer.element, '/users?role=professor&active=active', 'users', 'Assigned professor', u => `${u.name} (${u.reference})`);
     if (ticket !== generation) return;
@@ -532,19 +696,70 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
 
     const manageGrid = el('div', undefined, 'grid two');
     root.append(manageGrid);
+
+    const manageProg = el('article', undefined, 'card card-stack');
+    manageProg.append(el('h2', 'Manage programme'));
+    const progChoice = await picker(manageProg, '/programmes?scope=all', 'programmes', 'Manage programme', p => `${p.level} · ${p.code} — ${p.name}${p.archived_at ? ' (archived)' : ''}`);
+    if (ticket !== generation) return;
+    const updCode = el('input');
+    updCode.placeholder = 'Updated code (optional)';
+    updCode.maxLength = 30;
+    const updName = el('input');
+    updName.placeholder = 'Updated programme name (optional)';
+    updName.maxLength = 120;
+    const updLevel = levelSelect('updated_level', 'Updated degree level', { blank: true });
+    updLevel.node.options[0].textContent = 'Keep current level';
+    manageProg.append(
+      field('Updated programme code', updCode),
+      field('Updated programme name', updName),
+      updLevel.label,
+      action('Save programme changes', async () => {
+        if (!progChoice.value) return notice('Choose a programme.', true);
+        const payload = {};
+        if (updCode.value.trim()) payload.code = updCode.value.trim();
+        if (updName.value.trim()) payload.name = updName.value.trim();
+        if (updLevel.node.value) payload.level = updLevel.node.value;
+        await api(`/programmes/${progChoice.value}/edit`, payload);
+        notice('Programme updated.');
+        await renderAdminAcademics();
+      }, 'quiet'),
+    );
+    const progArchActions = el('div', undefined, 'actions');
+    for (const archived of [true, false]) {
+      progArchActions.append(action(archived ? 'Archive' : 'Restore', async () => {
+        if (!progChoice.value) return notice('Choose a programme.', true);
+        if (!await confirmAction('Change archive status? Existing records will be retained.')) return;
+        await api(`/programmes/${progChoice.value}/archive`, { archived });
+        notice(archived ? 'Programme archived.' : 'Programme restored.');
+        await renderAdminAcademics();
+      }, 'quiet'));
+    }
+    manageProg.append(progArchActions);
+    manageGrid.append(manageProg);
+
     for (const [path, key, label] of [['/semesters', 'semesters', 'Manage semester'], ['/courses', 'courses', 'Manage catalogue course']]) {
       const card = el('article', undefined, 'card card-stack');
       card.append(el('h2', label));
-      const choice = await picker(card, path, key, label, item => `${item.label || item.code}${item.archived_at ? ' (archived)' : ''}`);
+      const choice = await picker(card, path, key, label, item => `${item.label || item.code}${item.programme_code ? ` (${item.programme_level} ${item.programme_code})` : ''}${item.archived_at ? ' (archived)' : ''}`);
       if (ticket !== generation) return;
       if (key === 'courses') {
         const titleInput = el('input');
-        titleInput.placeholder = 'Updated course title';
+        titleInput.placeholder = 'Updated course title (optional)';
         titleInput.maxLength = 120;
-        card.append(field('Rename selected course', titleInput), action('Save course title', async () => {
+        const courseProgPicker = await picker(card, '/programmes?scope=active', 'programmes', 'Assign course programme', p => `${p.level} · ${p.code} — ${p.name}`, {
+          blank: true,
+          blankLabel: 'Keep / Unassigned',
+          extraOptions: [['__clear__', 'Clear programme (Unassigned)']],
+        });
+        if (ticket !== generation) return;
+        card.append(field('Rename selected course', titleInput), action('Save course changes', async () => {
           if (!choice.value) return notice('Choose a course.', true);
-          await api(`/courses/${choice.value}/edit`, { title: titleInput.value });
-          notice('Course title updated.');
+          const payload = {};
+          if (titleInput.value.trim()) payload.title = titleInput.value.trim();
+          if (courseProgPicker.value === '__clear__') payload.programme_id = null;
+          else if (courseProgPicker.value) payload.programme_id = courseProgPicker.value;
+          await api(`/courses/${choice.value}/edit`, payload);
+          notice('Course updated.');
           await renderAdminAcademics();
         }, 'quiet'));
       } else {
@@ -647,7 +862,8 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
     ];
 
     const headerCard = el('article', undefined, 'card card-stack');
-    headerCard.append(el('span', `${o.semester_label} · Section ${o.section}`, 'step'));
+    const prog = programmeLabel(o);
+    headerCard.append(el('span', `${prog ? prog + ' · ' : ''}${o.semester_label} · Section ${o.section}`, 'step'));
     const kpiGrid = el('div', undefined, 'overview-kpis');
     const kpiDefs = [
       { label: 'Classes held', value: totals.sessions_held, status: null },

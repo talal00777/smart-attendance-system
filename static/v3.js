@@ -466,7 +466,14 @@ function parseRoute(pathname, search) {
   if (clean === '/courses') {
     return {
       page: 'courses',
-      query: { semester: q.get('semester') || '', scope: q.get('scope') || 'active', q: q.get('q') || '', offset: Number(q.get('offset')) || 0 },
+      query: {
+        level: q.get('level') || '',
+        programme: q.get('programme') || '',
+        semester: q.get('semester') || '',
+        scope: q.get('scope') || 'active',
+        q: q.get('q') || '',
+        offset: Number(q.get('offset')) || 0,
+      },
     };
   }
   const courseOverviewMatch = clean.match(/^\/courses\/([^/]+)\/overview$/);
@@ -1547,13 +1554,111 @@ async function loadAccountChoice(selector, role, append = false) {
   state.more.hidden = !data.page?.has_more;
 }
 
+const PROGRAMME_LEVELS = ['Foundation', 'Diploma', 'BSc', 'BA', 'MSc', 'MA', 'PhD'];
+let cachedProgrammes = [];
+
+async function fetchAdminProgrammes() {
+  try {
+    const res = await api('/programmes?scope=active&limit=100&offset=0');
+    cachedProgrammes = res.programmes || [];
+  } catch {
+    cachedProgrammes = [];
+  }
+  return cachedProgrammes;
+}
+
+function populateProgrammeSelect(select, programmes, { blankLabel = 'Unassigned', extraOptions = [], preserve = true } = {}) {
+  if (!select) return;
+  const previous = preserve ? select.value : '';
+  select.replaceChildren();
+  const blank = el('option', blankLabel);
+  blank.value = '';
+  select.append(blank);
+  for (const [val, lbl] of extraOptions) {
+    const opt = el('option', lbl);
+    opt.value = val;
+    select.append(opt);
+  }
+  for (const p of programmes) {
+    const opt = el('option', `${p.level} · ${p.code} — ${p.name}`);
+    opt.value = p.id;
+    select.append(opt);
+  }
+  if (previous && [...select.options].some(o => o.value === previous)) select.value = previous;
+}
+
+function syncUserRoleProgrammeVisibility() {
+  const roleSel = $('#user-role-select');
+  const progField = $('#user-programme-field');
+  if (!roleSel || !progField) return;
+  const isStudent = roleSel.value === 'student';
+  progField.hidden = !isStudent;
+  if (!isStudent && $('#user-programme-select')) $('#user-programme-select').value = '';
+}
+$('#user-role-select')?.addEventListener('change', syncUserRoleProgrammeVisibility);
+
+async function refreshDirectoryFilterOptions() {
+  const levelSel = $('#student-level-scope');
+  const progSel = $('#student-programme-scope');
+  const semSel = $('#student-semester-scope');
+  const offSel = $('#student-offering-scope');
+  const bulkProgSel = $('#bulk-assign-programme-select');
+  if (!progSel || !semSel || !offSel) return;
+
+  const selectedLevel = levelSel?.value || '';
+  const allProgs = await fetchAdminProgrammes();
+  const filteredProgs = selectedLevel ? allProgs.filter(p => p.level === selectedLevel) : allProgs;
+  populateProgrammeSelect(progSel, filteredProgs, {
+    blankLabel: 'All programmes',
+    extraOptions: [['unassigned', 'Unassigned students']],
+  });
+  populateProgrammeSelect(bulkProgSel, allProgs, {
+    blankLabel: 'Clear programme (Unassigned)',
+  });
+
+  try {
+    const semRes = await api('/semesters?limit=50&offset=0');
+    const prevSem = semSel.value;
+    semSel.replaceChildren();
+    const blankSem = el('option', 'All semesters');
+    blankSem.value = '';
+    semSel.append(blankSem);
+    for (const s of semRes.semesters || []) {
+      const opt = el('option', s.label);
+      opt.value = s.id;
+      semSel.append(opt);
+    }
+    if (prevSem && [...semSel.options].some(o => o.value === prevSem)) semSel.value = prevSem;
+  } catch { /* Non-fatal */ }
+
+  try {
+    const qs = new URLSearchParams({ scope: 'all', limit: '50', offset: '0' });
+    if (selectedLevel) qs.set('level', selectedLevel);
+    if (progSel.value) qs.set('programme_id', progSel.value);
+    if (semSel.value) qs.set('semester_id', semSel.value);
+    const offRes = await api(`/offerings?${qs}`);
+    const prevOff = offSel.value;
+    offSel.replaceChildren();
+    const blankOff = el('option', 'All courses & sections');
+    blankOff.value = '';
+    offSel.append(blankOff);
+    for (const o of offRes.offerings || []) {
+      const prefix = o.programme_code ? `${o.programme_level} ${o.programme_code} · ` : '';
+      const opt = el('option', `${prefix}${o.code} · Sec ${o.section} (${o.semester_label})`);
+      opt.value = o.id;
+      offSel.append(opt);
+    }
+    if (prevOff && [...offSel.options].some(o => o.value === prevOff)) offSel.value = prevOff;
+  } catch { /* Non-fatal */ }
+}
+
 function setupStudentManagement() {
   if ($('#student-management')) return;
-  const panel = el('article', undefined, 'card');
+  const panel = el('article', undefined, 'card card-stack');
   panel.id = 'student-management';
   panel.append(
     el('h2', 'Account access & passkeys'),
-    el('p', 'Deactivation blocks access across all classes and cancels unfinished attempts. Attendance history is retained. Reactivation requires a fresh sign-in.'),
+    el('p', 'Filter students by degree level, programme, semester, and course section. Deactivation blocks access across all classes while retaining history.'),
   );
   const roleFilter = el('select');
   roleFilter.id = 'account-role-scope';
@@ -1569,19 +1674,88 @@ function setupStudentManagement() {
     option.value = value;
     filter.append(option);
   }
+  const levelFilter = el('select');
+  levelFilter.id = 'student-level-scope';
+  const blankLevel = el('option', 'All levels');
+  blankLevel.value = '';
+  levelFilter.append(blankLevel);
+  for (const lvl of PROGRAMME_LEVELS) {
+    const opt = el('option', lvl);
+    opt.value = lvl;
+    levelFilter.append(opt);
+  }
+  const progFilter = el('select');
+  progFilter.id = 'student-programme-scope';
+  const semFilter = el('select');
+  semFilter.id = 'student-semester-scope';
+  const offFilter = el('select');
+  offFilter.id = 'student-offering-scope';
+
   const search = el('input');
   search.type = 'search';
   search.id = 'student-search';
   search.placeholder = 'Search by name or reference';
   const controls = el('div', undefined, 'form-row');
-  controls.append(field('Role', roleFilter), field('Status view', filter), field('Search name or reference', search));
+  controls.append(
+    field('Role', roleFilter),
+    field('Status view', filter),
+    field('Degree level', levelFilter),
+    field('Programme', progFilter),
+    field('Semester', semFilter),
+    field('Course & section', offFilter),
+    field('Search name or reference', search),
+  );
+
+  const bulkAssign = el('details');
+  bulkAssign.append(el('summary', 'Bulk assign students to a programme'));
+  const bulkBody = el('div', undefined, 'details-body stack');
+  const bulkProgSel = el('select');
+  bulkProgSel.id = 'bulk-assign-programme-select';
+  const bulkRefs = el('textarea');
+  bulkRefs.rows = 3;
+  bulkRefs.placeholder = 'One student reference per line';
+  bulkBody.append(
+    field('Target programme & level', bulkProgSel),
+    field('Student references', bulkRefs),
+    action('Assign programme to batch', async () => {
+      const refs = bulkRefs.value.split(/[\r\n,]+/).map(v => v.trim()).filter(Boolean);
+      if (!refs.length) return notice('Enter at least one student reference.', true);
+      const res = await api('/users/bulk-programme', {
+        programme_id: bulkProgSel.value || null,
+        references: refs,
+      });
+      bulkRefs.value = '';
+      notice(`Updated programme assignment for ${res.updated.length} student(s).`);
+      await renderStudents();
+    }, 'quiet'),
+  );
+  bulkAssign.append(bulkBody);
+
   const list = el('div');
   list.id = 'student-list';
-  panel.append(controls, list);
+  panel.append(controls, bulkAssign, list);
   $('#accounts-tab-directory').append(panel);
+
   const reload = () => { studentOffset = 0; return renderStudents(); };
   roleFilter.addEventListener('change', () => reload().catch(noticeError));
   filter.addEventListener('change', () => reload().catch(noticeError));
+  levelFilter.addEventListener('change', async () => {
+    progFilter.value = '';
+    offFilter.value = '';
+    await refreshDirectoryFilterOptions();
+    await reload();
+  });
+  progFilter.addEventListener('change', async () => {
+    offFilter.value = '';
+    await refreshDirectoryFilterOptions();
+    await reload();
+  });
+  semFilter.addEventListener('change', async () => {
+    offFilter.value = '';
+    await refreshDirectoryFilterOptions();
+    await reload();
+  });
+  offFilter.addEventListener('change', () => reload().catch(noticeError));
   search.addEventListener('input', debounce(reload));
 }
 
@@ -1589,8 +1763,23 @@ async function renderStudents() {
   const sequence = ++studentRequest;
   const role = $('#account-role-scope')?.value || 'student';
   const scope = $('#student-scope').value;
+  const level = $('#student-level-scope')?.value || '';
+  const programmeId = $('#student-programme-scope')?.value || '';
+  const semesterId = $('#student-semester-scope')?.value || '';
+  const offeringId = $('#student-offering-scope')?.value || '';
   const query = $('#student-search').value.trim().toLowerCase();
-  const result = await api(`/users?role=${role}&active=${scope}&q=${encodeURIComponent(query)}&limit=25&offset=${studentOffset}`);
+  const qs = new URLSearchParams({
+    role,
+    active: scope,
+    q: query,
+    limit: '25',
+    offset: String(studentOffset),
+  });
+  if (level) qs.set('level', level);
+  if (programmeId) qs.set('programme_id', programmeId);
+  if (semesterId) qs.set('semester_id', semesterId);
+  if (offeringId) qs.set('offering_id', offeringId);
+  const result = await api(`/users?${qs}`);
   if (sequence !== studentRequest) return;
   managedStudents = result.users;
   const list = $('#student-list');
@@ -1598,8 +1787,25 @@ async function renderStudents() {
   for (const account of managedStudents) {
     const row = el('article', undefined, 'card');
     const head = el('div', undefined, 'actions');
-    head.append(el('h3', `${account.name} (${account.reference})`), el('span', `${account.role} · ${account.active ? 'Active' : 'Inactive'}`, account.active ? 'badge' : 'badge pending'));
+    head.append(
+      el('h3', `${account.name} (${account.reference})`),
+      el('span', `${account.role} · ${account.active ? 'Active' : 'Inactive'}`, account.active ? 'badge' : 'badge pending'),
+    );
+    if (account.role === 'student') {
+      const progBadge = account.programme_code
+        ? `${account.programme_level} · ${account.programme_code}`
+        : 'Unassigned';
+      head.append(el('span', progBadge, account.programme_code ? 'badge neutral' : 'badge pending'));
+    }
     row.append(head);
+    if (account.role === 'student' && Array.isArray(account.enrolments) && account.enrolments.length) {
+      const enrolWrap = el('div', undefined, 'actions');
+      for (const e of account.enrolments) {
+        const lbl = `${e.code} · Sec ${e.section} (${e.semester_label})${e.cross_programme ? ' · Elective' : ''}`;
+        enrolWrap.append(el('span', lbl, 'badge neutral'));
+      }
+      row.append(enrolWrap);
+    }
     const reason = el('input');
     reason.maxLength = 300;
     reason.value = reasonDrafts.get(account.id) || '';
@@ -1625,7 +1831,7 @@ async function renderStudents() {
     row.append(statusRow);
 
     const credPanel = el('details');
-    credPanel.append(el('summary', 'Passkeys & rename'));
+    credPanel.append(el('summary', account.role === 'student' ? 'Passkeys, programme & rename' : 'Passkeys & rename'));
     const credBody = el('div', undefined, 'details-body stack');
     const renameIn = el('input');
     renameIn.value = account.name;
@@ -1636,8 +1842,21 @@ async function renderStudents() {
       notice('Display name updated.');
       await renderStudents();
     }, 'quiet'));
+    credBody.append(renameRow);
+    if (account.role === 'student') {
+      const progIn = el('select');
+      populateProgrammeSelect(progIn, cachedProgrammes, { blankLabel: 'Unassigned', preserve: false });
+      progIn.value = account.programme_id || '';
+      const progRow = el('div', undefined, 'form-row');
+      progRow.append(field('Student programme & level', progIn), action('Save programme', async () => {
+        await api(`/users/${account.id}/edit`, { programme_id: progIn.value || null });
+        notice('Student programme updated.');
+        await renderStudents();
+      }, 'quiet'));
+      credBody.append(progRow);
+    }
     const credBox = el('div');
-    credBody.append(renameRow, credBox);
+    credBody.append(credBox);
     credPanel.append(credBody);
     async function loadCredentials() {
       const { credentials } = await api(`/users/${account.id}/credentials`);
@@ -1682,12 +1901,19 @@ async function loadAccountsPage(tab = 'provision') {
   $('#accounts-tab-provision').hidden = activeTab !== 'provision';
   $('#accounts-tab-directory').hidden = activeTab !== 'directory';
   $('#accounts-tab-recovery').hidden = activeTab !== 'recovery';
-  if (activeTab === 'provision' && $('#trial-qr-card')) {
-    const qr = await api('/trial/landing-qr');
-    $('#trial-qr-image').src = `data:image/svg+xml;base64,${btoa(qr.svg)}`;
-    $('#trial-qr-url').textContent = qr.url;
+  if (activeTab === 'provision') {
+    const progs = await fetchAdminProgrammes();
+    populateProgrammeSelect($('#user-programme-select'), progs, { blankLabel: 'Unassigned' });
+    populateProgrammeSelect($('#bulk-user-programme-select'), progs, { blankLabel: 'Unassigned (or per-row CSV)' });
+    syncUserRoleProgrammeVisibility();
+    if ($('#trial-qr-card')) {
+      const qr = await api('/trial/landing-qr');
+      $('#trial-qr-image').src = `data:image/svg+xml;base64,${btoa(qr.svg)}`;
+      $('#trial-qr-url').textContent = qr.url;
+    }
   } else if (activeTab === 'directory') {
     setupStudentManagement();
+    await refreshDirectoryFilterOptions();
     await renderStudents();
   } else if (activeTab === 'recovery') {
     await loadAccountChoice('#recovery-user', 'all');
@@ -1716,17 +1942,21 @@ function showInvitation(result, targetSelector = '#invitation-result') {
 bind('#user-form', async form => {
   const data = formData(form);
   if (data.ttl_seconds) data.ttl_seconds = Number(data.ttl_seconds);
+  if (data.role !== 'student' || !data.programme_id) delete data.programme_id;
   showInvitation(await api('/users', data), '#invitation-result');
   form.reset();
+  syncUserRoleProgrammeVisibility();
   notice('Account provisioned. Deliver the invitation securely.');
 });
 bind('#bulk-user-form', async form => {
   const data = formData(form);
-  const res = await api('/users/bulk', {
+  const payload = {
     csv: data.csv,
     ttl_seconds: Number(data.ttl_seconds || 86400),
     skip_existing: form.elements.skip_existing.checked,
-  });
+  };
+  if (data.programme_id) payload.programme_id = data.programme_id;
+  const res = await api('/users/bulk', payload);
   const lines = res.created.map(item => `${item.reference} (${item.role}): ${item.invitation}`);
   if (res.skipped.length) lines.push('Skipped existing: ' + res.skipped.join(', '));
   $('#bulk-invitation-result').hidden = false;
@@ -1996,7 +2226,15 @@ function renderExportPreview() {
     const p = sectionData;
     if (p) {
       const kv = el('div', undefined, 'kv-grid');
-      for (const [k, v] of [['Reference', p.reference], ['Name', p.name], ['Role', p.role], ['Status', p.active ? 'Active' : 'Inactive'], ['Created', new Date(p.created_at * 1000).toLocaleString()]]) {
+      const profileRows = [
+        ['Reference', p.reference],
+        ['Name', p.name],
+        ['Role', p.role],
+        ...(p.role === 'student' ? [['Programme', p.programme_code ? `${p.programme_level} · ${p.programme_code} — ${p.programme_name}` : 'Unassigned']] : []),
+        ['Status', p.active ? 'Active' : 'Inactive'],
+        ['Created', new Date(p.created_at * 1000).toLocaleString()],
+      ];
+      for (const [k, v] of profileRows) {
         const item = el('div', undefined, 'kv-item');
         item.append(el('span', k, 'kv-label'), el('span', String(v), 'kv-value'));
         kv.append(item);
@@ -2153,7 +2391,8 @@ async function showStudentSession(id, { preserveStatus = false } = {}) {
   const crumbs = [{ label: 'Dashboard', href: '/' }];
   if (session.course) crumbs.push({ label: 'My courses', href: '/courses' });
   crumbs.push({ label: parentLabel, href: parentHref }, { label: session.title });
-  setHeader(session.course ? `${session.course.code} · ${session.course.semester_label}` : 'CLASS SESSION',
+  const progPrefix = session.course?.programme_code ? `${session.course.programme_level} · ${session.course.programme_code} · ` : '';
+  setHeader(session.course ? `${progPrefix}${session.course.code} · ${session.course.semester_label}` : 'CLASS SESSION',
     `${session.held_on ? session.held_on + ' | ' : ''}${session.title}`, crumbs);
 
   const summary = $('#student-session-summary');

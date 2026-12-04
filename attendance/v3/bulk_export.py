@@ -6,7 +6,7 @@ import threading
 
 from flask import Blueprint, Response, current_app, g, jsonify, request
 
-from .academics import offering_access, record_query
+from .academics import check_course_enrolment_rules, offering_access, record_query, valid_programme_code, valid_programme_level
 from .attendance import assess_attendance_batch
 from .audit_events import COURSE_BULK_ENROLLED, PERSONAL_DATA_EXPORTED, USERS_BULK_PROVISIONED
 from .auth import create_user
@@ -135,7 +135,14 @@ def _parse_bulk_users(data):
         for idx, item in enumerate(raw_rows, start=1):
             if not isinstance(item, dict):
                 raise ApiError(f'Row {idx} must be an object.')
-            parsed.append((item.get('reference'), item.get('name'), item.get('role', 'student')))
+            parsed.append((
+                item.get('reference'),
+                item.get('name'),
+                item.get('role', 'student'),
+                item.get('programme_id'),
+                item.get('programme_code'),
+                item.get('level'),
+            ))
         return parsed
     csv_text = data.get('csv')
     if not isinstance(csv_text, str) or not csv_text.strip():
@@ -149,9 +156,12 @@ def _parse_bulk_users(data):
         rows = rows[1:]
     parsed = []
     for idx, row in enumerate(rows, start=1):
-        if len(row) < 2 or len(row) > 3:
-            raise ApiError(f'CSV row {idx} must have 2 or 3 columns: reference, name[, role].')
-        parsed.append((row[0], row[1], row[2] if len(row) == 3 and row[2].strip() else 'student'))
+        if len(row) < 2 or len(row) > 5 or len(row) == 4:
+            raise ApiError(f'CSV row {idx} must have 2, 3, or 5 columns: reference, name[, role[, programme_code, level]].')
+        role = row[2] if len(row) >= 3 and row[2].strip() else 'student'
+        p_code = row[3].strip() if len(row) == 5 and row[3].strip() else None
+        p_level = row[4].strip() if len(row) == 5 and row[4].strip() else None
+        parsed.append((row[0], row[1], role, None, p_code, p_level))
     return parsed
 
 
@@ -164,9 +174,16 @@ def bulk_provision_users():
         raise ApiError(f'Bulk provisioning accepts between 1 and {MAX_BULK_ROWS} users per request.')
     ttl = data.get('ttl_seconds')
     skip_existing = bool(data.get('skip_existing', False))
+    raw_default_pid = data.get('programme_id')
+    if isinstance(raw_default_pid, str):
+        default_pid = raw_default_pid.strip() or None
+    elif raw_default_pid is None:
+        default_pid = None
+    else:
+        raise ApiError('programme_id must be text.')
     cleaned = []
     seen = set()
-    for idx, (ref, name, role) in enumerate(parsed, start=1):
+    for idx, (ref, name, role, row_pid, p_code, p_level) in enumerate(parsed, start=1):
         if not isinstance(ref, str) or not ref.strip() or len(ref.strip()) > 120:
             raise ApiError(f'Row {idx}: invalid reference.')
         if not isinstance(name, str) or not name.strip() or len(name.strip()) > 120:
@@ -174,28 +191,55 @@ def bulk_provision_users():
         role_val = role.strip().lower() if isinstance(role, str) else ''
         if role_val not in ('student', 'professor', 'admin'):
             raise ApiError(f'Row {idx}: role must be student, professor or admin.')
+        if bool(p_code) != bool(p_level):
+            raise ApiError(f'Row {idx}: provide both programme_code and level together.')
+        norm_code = valid_programme_code(p_code) if p_code else None
+        norm_level = valid_programme_level(p_level) if p_level else None
+        norm_pid = row_pid.strip() or None if isinstance(row_pid, str) else row_pid
+        if norm_pid is not None and not isinstance(norm_pid, str):
+            raise ApiError(f'Row {idx}: invalid programme_id.')
         ref_val = ref.strip()
         if ref_val in seen:
             raise ApiError(f'Duplicate reference in batch: {ref_val}')
         seen.add(ref_val)
-        cleaned.append((ref_val, name.strip(), role_val))
+        cleaned.append((ref_val, name.strip(), role_val, norm_pid, norm_code, norm_level))
     created, skipped = [], []
     with transaction() as db:
         stamp = now()
-        for ref_val, name_val, role_val in cleaned:
+        if default_pid is not None:
+            if db.execute('SELECT 1 FROM programmes WHERE id=? AND archived_at IS NULL', (default_pid,)).fetchone() is None:
+                raise ApiError('Select an active programme.')
+        prog_cache = {
+            (r['code'], r['level']): r['id']
+            for r in db.execute('SELECT id,code,level FROM programmes WHERE archived_at IS NULL')
+        }
+        for ref_val, name_val, role_val, row_pid, norm_code, norm_level in cleaned:
             exists = db.execute('SELECT id FROM users WHERE reference=?', (ref_val,)).fetchone()
             if exists is not None:
                 if skip_existing:
                     skipped.append(ref_val)
                     continue
                 raise ApiError(f'Reference already exists: {ref_val}', 409, 'CONFLICT')
+            effective_pid = row_pid
+            if effective_pid is None and norm_code and norm_level:
+                effective_pid = prog_cache.get((norm_code, norm_level))
+                if effective_pid is None:
+                    raise ApiError(f'Active programme not found: {norm_level} {norm_code}.', 404, 'NOT_FOUND')
+            if effective_pid is None and role_val == 'student':
+                effective_pid = default_pid
             try:
-                user_id, invitation = create_user(db, ref_val, name_val, role_val, g.user['id'], ttl=ttl, stamp=stamp)
+                user_id, invitation = create_user(
+                    db, ref_val, name_val, role_val, g.user['id'],
+                    ttl=ttl, stamp=stamp, programme_id=effective_pid,
+                )
             except sqlite3.IntegrityError as exc:
                 raise ApiError(f'Reference conflict: {ref_val}', 409, 'CONFLICT') from exc
-            created.append({'id': user_id, 'reference': ref_val, 'name': name_val, 'role': role_val, 'invitation': invitation})
+            created.append({
+                'id': user_id, 'reference': ref_val, 'name': name_val, 'role': role_val,
+                'programme_id': effective_pid, 'invitation': invitation,
+            })
         audit(db, g.user['id'], USERS_BULK_PROVISIONED, 'users',
-              {'created_count': len(created), 'skipped_count': len(skipped)}, stamp=stamp)
+              {'created_count': len(created), 'skipped_count': len(skipped), 'programme_id': default_pid}, stamp=stamp)
     effective_ttl = int(ttl if ttl is not None else current_app.config.get('INVITATION_TTL_SECONDS', 900))
     return jsonify({'created': created, 'skipped': skipped, 'expires_in': effective_ttl}), 201
 
@@ -232,29 +276,51 @@ def bulk_enrol_course(identifier):
     if any(len(r) > 120 for r in unique_refs):
         raise ApiError('Student references must be at most 120 characters.')
     strict = bool(data.get('strict', False))
+    allow_cross = data.get('allow_cross_programme', False)
+    if type(allow_cross) is not bool:
+        raise ApiError('allow_cross_programme must be a boolean.')
+    override_reason = data.get('override_reason')
+    if allow_cross and g.user['role'] != 'admin':
+        raise ApiError('Only an administrator can approve a cross-programme elective override.', 403, 'FORBIDDEN')
     ph = ','.join('?' for _ in unique_refs)
     pre_rows = get_db().execute(f"SELECT id,reference FROM users WHERE role='student' AND reference IN ({ph})", unique_refs).fetchall()
     extra = [r['id'] for r in pre_rows]
-    enrolled, missing = [], []
+    enrolled, missing, rejected = [], [], []
+    cross_count = 0
     with transaction(extra_users=extra) as db:
-        offering_access(identifier, manage=True, writable=True, lock_offering=True)
-        found = {r['reference']: r['id'] for r in db.execute(
-            f"SELECT id,reference FROM users WHERE role='student' AND active=1 AND reference IN ({ph})", unique_refs)}
+        offering = offering_access(identifier, manage=True, writable=True, lock_offering=True)
+        found = {r['reference']: r for r in db.execute(
+            f"SELECT id,reference,programme_id FROM users WHERE role='student' AND active=1 AND reference IN ({ph})", unique_refs)}
         stamp = now()
         for ref in unique_refs:
-            student_id = found.get(ref)
-            if student_id is None:
+            student_row = found.get(ref)
+            if student_row is None:
                 missing.append(ref)
                 continue
-            db.execute('''INSERT INTO course_enrolments(offering_id,user_id,active,joined_at,updated_at) VALUES(?,?,1,?,?)
-                ON CONFLICT(offering_id,user_id) DO UPDATE SET active=1,updated_at=excluded.updated_at''',
-                (identifier, student_id, stamp, stamp))
+            cross_programme, err_code, err_msg = check_course_enrolment_rules(
+                db, offering, student_row, allow_cross_programme=allow_cross, override_reason=override_reason,
+            )
+            if err_code is not None:
+                rejected.append({'reference': ref, 'code': err_code, 'reason': err_msg})
+                continue
+            db.execute('''INSERT INTO course_enrolments(offering_id,user_id,active,joined_at,updated_at,cross_programme) VALUES(?,?,1,?,?,?)
+                ON CONFLICT(offering_id,user_id) DO UPDATE SET active=1,updated_at=excluded.updated_at,cross_programme=excluded.cross_programme''',
+                (identifier, student_row['id'], stamp, stamp, cross_programme))
             enrolled.append(ref)
+            if cross_programme:
+                cross_count += 1
         if strict and missing:
             raise ApiError('Active student references not found: ' + ', '.join(missing[:10]), 404, 'NOT_FOUND')
-        audit(db, g.user['id'], COURSE_BULK_ENROLLED, identifier,
-              {'enrolled_count': len(enrolled), 'missing_count': len(missing)}, stamp=stamp)
-    return jsonify({'ok': True, 'enrolled': enrolled, 'missing': missing})
+        if strict and rejected:
+            first = rejected[0]
+            status = 400 if first['code'] == 'OVERRIDE_REASON_REQUIRED' else 409
+            raise ApiError(f"{first['reference']}: {first['reason']}", status, first['code'])
+        details = {'enrolled_count': len(enrolled), 'missing_count': len(missing), 'rejected_count': len(rejected)}
+        if cross_count:
+            details['cross_programme_count'] = cross_count
+            details['override_reason'] = override_reason.strip()
+        audit(db, g.user['id'], COURSE_BULK_ENROLLED, identifier, details, stamp=stamp)
+    return jsonify({'ok': True, 'enrolled': enrolled, 'missing': missing, 'rejected': rejected})
 
 
 @bulk_api.get('/sessions/<session_id>/attendance.csv')
@@ -284,8 +350,10 @@ def export_session_csv(session_id):
                     'EXPORT_TOO_LARGE',
                 )
             stamp = now()
-            students = db.execute('''SELECT u.id,u.reference,u.name,r.reason AS review_reason
+            students = db.execute('''SELECT u.id,u.reference,u.name,p.code AS programme_code,p.level AS programme_level,
+                    r.reason AS review_reason
                 FROM users u JOIN enrolments e ON e.user_id=u.id
+                LEFT JOIN programmes p ON p.id=u.programme_id
                 LEFT JOIN review_requests r ON r.user_id=u.id AND r.session_id=e.session_id AND r.open=1
                 WHERE e.session_id=? ORDER BY u.reference,u.id LIMIT ? OFFSET ?''',
                 (session_id, eff_limit, eff_offset)).fetchall()
@@ -293,6 +361,7 @@ def export_session_csv(session_id):
         rows = []
         for student in students:
             att, _ = assessments[(student['id'], session_id)]
+            prog = f"{student['programme_level']} {student['programme_code']}" if student['programme_code'] else ''
             rows.append([
                 student['reference'],
                 student['name'],
@@ -302,12 +371,13 @@ def export_session_csv(session_id):
                 att['timing'] or '',
                 'yes' if att['confirmed'] else 'no',
                 student['review_reason'] or '',
+                prog,
             ])
         safe_id = ''.join(ch for ch in session['id'] if ch.isalnum() or ch in '-_')[:32]
         close_db()
         return _csv_response(
             f'session-{safe_id}-attendance.csv',
-            ['reference', 'name', 'checkpoints', 'in_person_stages', 'state', 'timing', 'confirmed', 'open_review_reason'],
+            ['reference', 'name', 'checkpoints', 'in_person_stages', 'state', 'timing', 'confirmed', 'open_review_reason', 'programme'],
             rows,
             on_close=release_once,
         )
@@ -379,7 +449,9 @@ def export_register_csv(identifier):
                 [*args, eff_session_limit, eff_session_offset],
             ))
             users = list(db.execute(
-                '''SELECT DISTINCT u.id,u.reference,u.name FROM users u JOIN enrolments e ON e.user_id=u.id
+                '''SELECT DISTINCT u.id,u.reference,u.name,p.code AS programme_code,p.level AS programme_level
+                   FROM users u LEFT JOIN programmes p ON p.id=u.programme_id
+                   JOIN enrolments e ON e.user_id=u.id
                    JOIN class_sessions s ON s.id=e.session_id WHERE ''' + scope +
                 ' ORDER BY u.reference,u.id LIMIT ? OFFSET ?',
                 [*args, eff_student_limit, eff_student_offset],
@@ -397,7 +469,7 @@ def export_register_csv(identifier):
                         where = [s_in, 'e.user_id IN (' + ','.join('?' for _ in u_ids) + ')']
                         for r in db.execute(record_query(where), [stamp, stamp, stamp, *s_chunk, *u_ids]):
                             grid[(r['user_id'], r['session_id'])] = dict(r)
-        headers = ['reference', 'name', 'classes_enrolled', 'present', 'late_subset_of_present', 'reviewed_absent', 'pending_review', 'incomplete']
+        headers = ['reference', 'name', 'classes_enrolled', 'present', 'late_subset_of_present', 'reviewed_absent', 'pending_review', 'incomplete', 'programme']
         headers += [f"{s['held_on'] or 'undated'} | {s['title']}" for s in sessions]
         rows = []
         for u in users:
@@ -424,7 +496,8 @@ def export_register_csv(identifier):
                 else:
                     incomplete += 1
                     cells.append('START_ONLY' if rec['start_stage'] else ('END_AWAITING_START' if rec['end_stage'] else 'INCOMPLETE'))
-            rows.append([u['reference'], u['name'], enrolled_count, present, late, absent, pending, incomplete, *cells])
+            prog = f"{u['programme_level']} {u['programme_code']}" if u['programme_code'] else ''
+            rows.append([u['reference'], u['name'], enrolled_count, present, late, absent, pending, incomplete, prog, *cells])
         safe_code = ''.join(ch for ch in f"{offering['code']}-{offering['section']}" if ch.isalnum() or ch in '-_')[:40]
         close_db()
         return _csv_response(f'register-{safe_code}.csv', headers, rows, on_close=release_once)
@@ -480,7 +553,9 @@ def personal_data_export():
             stamp = now()
             if effective_section in ('all', 'profile'):
                 profile = dict(db.execute(
-                    'SELECT id,reference,name,role,active,created_at FROM users WHERE id=?',
+                    '''SELECT u.id,u.reference,u.name,u.role,u.active,u.created_at,
+                              u.programme_id,p.code AS programme_code,p.name AS programme_name,p.level AS programme_level
+                       FROM users u LEFT JOIN programmes p ON p.id=u.programme_id WHERE u.id=?''',
                     (user_id,),
                 ).fetchone())
                 section_pages['profile'] = {'limit': eff_limit, 'offset': eff_offset, 'has_more': False, 'next_offset': None}
@@ -549,10 +624,11 @@ def personal_data_export():
 
         if fmt == 'csv':
             if effective_section == 'profile':
+                prog = f"{profile['programme_level']} {profile['programme_code']}" if profile.get('programme_code') else ''
                 return _csv_response(
                     f'{safe_ref}-profile.csv',
-                    ['reference', 'name', 'role', 'active', 'created_at'],
-                    [[profile['reference'], profile['name'], profile['role'], 'yes' if profile['active'] else 'no', profile['created_at']]],
+                    ['reference', 'name', 'role', 'programme', 'active', 'created_at'],
+                    [[profile['reference'], profile['name'], profile['role'], prog, 'yes' if profile['active'] else 'no', profile['created_at']]],
                     on_close=release_once,
                 )
             if effective_section == 'credentials':

@@ -1,10 +1,11 @@
 PRAGMA foreign_keys = ON;
-CREATE TABLE IF NOT EXISTS v3_metadata (version INTEGER PRIMARY KEY CHECK(version=5));
-INSERT OR IGNORE INTO v3_metadata VALUES (5);
+CREATE TABLE IF NOT EXISTS v3_metadata (version INTEGER PRIMARY KEY CHECK(version=6));
+INSERT OR IGNORE INTO v3_metadata VALUES (6);
 CREATE TABLE IF NOT EXISTS users (
  id TEXT PRIMARY KEY, reference TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
  role TEXT NOT NULL CHECK(role IN ('student','professor','admin')),
- active INTEGER NOT NULL DEFAULT 1, created_at REAL NOT NULL
+ active INTEGER NOT NULL DEFAULT 1, created_at REAL NOT NULL,
+ programme_id TEXT REFERENCES programmes(id)
 );
 CREATE TABLE IF NOT EXISTS invitations (
  hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id),
@@ -41,6 +42,13 @@ CREATE TABLE IF NOT EXISTS boundaries (
  active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1))
 );
 CREATE INDEX IF NOT EXISTS boundary_zone_order ON boundaries(zone_key,created_at DESC);
+CREATE TABLE IF NOT EXISTS programmes (
+ id TEXT PRIMARY KEY, code TEXT NOT NULL, name TEXT NOT NULL,
+ level TEXT NOT NULL CHECK(level IN ('Foundation','Diploma','BSc','BA','MSc','MA','PhD')),
+ archived_at DOUBLE PRECISION, created_by TEXT NOT NULL REFERENCES users(id), created_at DOUBLE PRECISION NOT NULL,
+ UNIQUE(code,level)
+);
+CREATE INDEX IF NOT EXISTS programme_level_code ON programmes(level,code,id);
 CREATE TABLE IF NOT EXISTS semesters (
  id TEXT PRIMARY KEY, label TEXT NOT NULL, starts_on TEXT NOT NULL, ends_on TEXT NOT NULL,
  archived_at DOUBLE PRECISION, created_by TEXT NOT NULL REFERENCES users(id), created_at DOUBLE PRECISION NOT NULL,
@@ -48,7 +56,8 @@ CREATE TABLE IF NOT EXISTS semesters (
 );
 CREATE TABLE IF NOT EXISTS courses (
  id TEXT PRIMARY KEY, code TEXT NOT NULL UNIQUE, title TEXT NOT NULL, archived_at DOUBLE PRECISION,
- created_by TEXT NOT NULL REFERENCES users(id), created_at DOUBLE PRECISION NOT NULL
+ created_by TEXT NOT NULL REFERENCES users(id), created_at DOUBLE PRECISION NOT NULL,
+ programme_id TEXT REFERENCES programmes(id)
 );
 CREATE TABLE IF NOT EXISTS course_offerings (
  id TEXT PRIMARY KEY, course_id TEXT NOT NULL REFERENCES courses(id), semester_id TEXT NOT NULL REFERENCES semesters(id),
@@ -66,7 +75,8 @@ CREATE INDEX IF NOT EXISTS offering_instructor_user ON offering_instructors(user
 CREATE TABLE IF NOT EXISTS course_enrolments (
  offering_id TEXT NOT NULL REFERENCES course_offerings(id), user_id TEXT NOT NULL REFERENCES users(id),
  active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1)), joined_at DOUBLE PRECISION NOT NULL,
- updated_at DOUBLE PRECISION NOT NULL, PRIMARY KEY(offering_id,user_id)
+ updated_at DOUBLE PRECISION NOT NULL, cross_programme INTEGER NOT NULL DEFAULT 0 CHECK(cross_programme IN (0,1)),
+ PRIMARY KEY(offering_id,user_id)
 );
 CREATE INDEX IF NOT EXISTS offering_professor ON course_offerings(professor_id,semester_id,id);
 CREATE INDEX IF NOT EXISTS offering_semester ON course_offerings(semester_id,course_id,id);
@@ -142,3 +152,5 @@ CREATE INDEX IF NOT EXISTS qr_expires ON qr_tokens(expires_at);
 CREATE INDEX IF NOT EXISTS challenge_expires ON auth_challenges(expires_at);
 CREATE INDEX IF NOT EXISTS rate_started ON rate_limits(started_at);
 CREATE INDEX IF NOT EXISTS login_credential ON login_sessions(user_id,credential_id,expires_at);
+CREATE INDEX IF NOT EXISTS course_programme ON courses(programme_id,code,id);
+CREATE INDEX IF NOT EXISTS user_programme_role ON users(role,programme_id,active,name,id);

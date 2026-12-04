@@ -356,10 +356,10 @@ def create_app(test_config=None):
         if app.config['DATABASE_URL']:
             try:
                 with read_snapshot() as probe:
-                    if [r[0] for r in probe.execute('SELECT version FROM v3_metadata')] != [5]:
+                    if [r[0] for r in probe.execute('SELECT version FROM v3_metadata')] != [6]:
                         raise sqlite3.DatabaseError('Incompatible schema')
                     probe.execute('SELECT archived_at,offering_id,held_on,boundary_zone FROM class_sessions LIMIT 0')
-                    probe.execute('SELECT offering_id,user_id FROM course_enrolments LIMIT 0')
+                    probe.execute('SELECT offering_id,user_id,cross_programme FROM course_enrolments LIMIT 0')
                     probe.execute('SELECT offering_id,user_id,role FROM offering_instructors LIMIT 0')
                     probe.execute('SELECT user_id,session_id,stage,reason FROM in_person_verifications LIMIT 0')
                     probe.execute('SELECT zone_key,shape,polygon_json FROM boundaries LIMIT 0')
@@ -367,17 +367,20 @@ def create_app(test_config=None):
                     probe.execute('SELECT purpose FROM invitations LIMIT 0')
                     probe.execute('SELECT issued_at FROM auth_challenges LIMIT 0')
                     probe.execute('SELECT credential_id FROM login_sessions LIMIT 0')
+                    probe.execute('SELECT code,name,level FROM programmes LIMIT 0')
+                    probe.execute('SELECT programme_id FROM users LIMIT 0')
+                    probe.execute('SELECT programme_id FROM courses LIMIT 0')
             except sqlite3.DatabaseError:
                 return jsonify({'status': 'unavailable', 'message': 'Database unavailable or schema upgrade required.'}), 503
-            return jsonify({'status': 'ready', 'mode': 'v3-postgresql-candidate', 'schema_version': 5})
+            return jsonify({'status': 'ready', 'mode': 'v3-postgresql-candidate', 'schema_version': 6})
         # A readiness probe must not create a missing database.
         path = Path(app.config['V3_DATABASE']).resolve()
         try:
             with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=1)) as probe:
-                if probe.execute('SELECT version FROM v3_metadata').fetchall() != [(5,)]:
+                if probe.execute('SELECT version FROM v3_metadata').fetchall() != [(6,)]:
                     raise sqlite3.DatabaseError('Incompatible schema')
                 probe.execute('SELECT archived_at,offering_id,held_on,boundary_zone FROM class_sessions LIMIT 0')
-                probe.execute('SELECT offering_id,user_id FROM course_enrolments LIMIT 0')
+                probe.execute('SELECT offering_id,user_id,cross_programme FROM course_enrolments LIMIT 0')
                 probe.execute('SELECT offering_id,user_id,role FROM offering_instructors LIMIT 0')
                 probe.execute('SELECT user_id,session_id,stage,reason FROM in_person_verifications LIMIT 0')
                 probe.execute('SELECT zone_key,shape,polygon_json FROM boundaries LIMIT 0')
@@ -385,9 +388,12 @@ def create_app(test_config=None):
                 probe.execute('SELECT purpose FROM invitations LIMIT 0')
                 probe.execute('SELECT issued_at FROM auth_challenges LIMIT 0')
                 probe.execute('SELECT credential_id FROM login_sessions LIMIT 0')
+                probe.execute('SELECT code,name,level FROM programmes LIMIT 0')
+                probe.execute('SELECT programme_id FROM users LIMIT 0')
+                probe.execute('SELECT programme_id FROM courses LIMIT 0')
         except (OSError, sqlite3.DatabaseError):
             return jsonify({'status': 'unavailable', 'message': 'Database unavailable or schema upgrade required.'}), 503
-        return jsonify({'status': 'ready', 'mode': 'v3-local-prototype', 'schema_version': 5})
+        return jsonify({'status': 'ready', 'mode': 'v3-local-prototype', 'schema_version': 6})
 
     return app
 
@@ -413,9 +419,9 @@ def main():
         elif args.command == 'migrate-db':
             backup = migrate()
             if app.config['DATABASE_URL']:
-                print('PostgreSQL schema 5 ready. Existing application records preserved.')
+                print('PostgreSQL schema 6 ready. Existing application records preserved.')
             else:
-                print(f'Schema 5 ready. Backup: {backup}' if backup else 'Schema 5 already current; no changes made.')
+                print(f'Schema 6 ready. Backup: {backup}' if backup else 'Schema 6 already current; no changes made.')
         elif args.command == 'create-user':
             if not all((args.reference, args.name, args.role)):
                 parser.error('create-user requires --reference, --name and --role')

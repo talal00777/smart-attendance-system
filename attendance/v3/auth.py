@@ -43,14 +43,26 @@ def invite_user(db, user_id, actor_id=None, ttl=None, purpose='initial', stamp=N
     return token
 
 
-def create_user(db, reference, name, role, actor_id=None, ttl=None, stamp=None):
+def create_user(db, reference, name, role, actor_id=None, ttl=None, stamp=None, programme_id=None):
     if role not in ('student', 'professor', 'admin'):
         raise ApiError('Invalid role.')
+    if isinstance(programme_id, str):
+        programme_id = programme_id.strip() or None
+    elif programme_id is not None:
+        raise ApiError('programme_id must be text.')
+    if programme_id is not None:
+        if role != 'student':
+            raise ApiError('Only student accounts can be assigned to a programme.')
+        if db.execute('SELECT 1 FROM programmes WHERE id=? AND archived_at IS NULL', (programme_id,)).fetchone() is None:
+            raise ApiError('Select an active programme.')
     identifier = uid()
     stamp = now() if stamp is None else stamp
-    db.execute('INSERT INTO users(id,reference,name,role,created_at) VALUES(?,?,?,?,?)',
-               (identifier, reference, name, role, stamp))
-    audit(db, actor_id, USER_CREATED, identifier, {'role': role}, stamp=stamp)
+    db.execute('INSERT INTO users(id,reference,name,role,created_at,programme_id) VALUES(?,?,?,?,?,?)',
+               (identifier, reference, name, role, stamp, programme_id))
+    details = {'role': role}
+    if programme_id is not None:
+        details['programme_id'] = programme_id
+    audit(db, actor_id, USER_CREATED, identifier, details, stamp=stamp)
     return identifier, invite_user(db, identifier, actor_id, ttl=ttl, purpose='initial', stamp=stamp)
 
 
@@ -322,7 +334,14 @@ def login_complete():
 @auth.get('/me')
 @require_user()
 def me():
-    return jsonify({key: g.user[key] for key in ('id', 'reference', 'name', 'role')})
+    payload = {key: g.user[key] for key in ('id', 'reference', 'name', 'role')}
+    with read_snapshot() as db:
+        row = db.execute('''SELECT u.programme_id, p.code AS programme_code, p.name AS programme_name, p.level AS programme_level
+            FROM users u LEFT JOIN programmes p ON p.id=u.programme_id WHERE u.id=?''', (g.user['id'],)).fetchone()
+    if row is not None:
+        for key in ('programme_id', 'programme_code', 'programme_name', 'programme_level'):
+            payload[key] = row[key]
+    return jsonify(payload)
 
 
 @auth.get('/me/credentials')
