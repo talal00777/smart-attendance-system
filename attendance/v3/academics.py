@@ -13,6 +13,8 @@ from .audit_events import (
     OFFERING_INSTRUCTOR_REMOVED,
     OFFERING_PROFESSOR_CHANGED,
     OFFERING_UPDATED,
+    PROGRAMME_CREATED,
+    PROGRAMME_UPDATED,
     SEMESTER_CREATED,
     SEMESTER_UPDATED,
     SESSION_COURSE_ASSIGNED,
@@ -21,10 +23,69 @@ from .common import ApiError, audit, body, now, page_info, page_request, require
 from .db import get_db, read_snapshot, transaction, lock_resource
 
 academics = Blueprint('academics', __name__, url_prefix='/api/v3')
+PROGRAMME_LEVELS = ('Foundation', 'Diploma', 'BSc', 'BA', 'MSc', 'MA', 'PhD')
+_LEVEL_LOOKUP = {lvl.lower(): lvl for lvl in PROGRAMME_LEVELS}
 OFFERING_SELECT = '''SELECT o.*, c.code, c.title, c.archived_at AS course_archived_at,
+ c.programme_id, p.code AS programme_code, p.name AS programme_name, p.level AS programme_level,
+ p.archived_at AS programme_archived_at,
  t.label AS semester_label, t.starts_on, t.ends_on, t.archived_at AS semester_archived_at,
  u.name AS professor_name FROM course_offerings o JOIN courses c ON c.id=o.course_id
+ LEFT JOIN programmes p ON p.id=c.programme_id
  JOIN semesters t ON t.id=o.semester_id JOIN users u ON u.id=o.professor_id'''
+
+
+def valid_programme_level(raw):
+    if not isinstance(raw, str) or not raw.strip():
+        raise ApiError('Choose a valid degree level: ' + ', '.join(PROGRAMME_LEVELS) + '.')
+    canonical = _LEVEL_LOOKUP.get(raw.strip().lower())
+    if canonical is None:
+        raise ApiError('Choose a valid degree level: ' + ', '.join(PROGRAMME_LEVELS) + '.')
+    return canonical
+
+
+def valid_programme_code(raw):
+    value = raw.strip().upper() if isinstance(raw, str) else ''
+    if not re.fullmatch(r'[A-Z0-9][A-Z0-9._-]{0,29}', value):
+        raise ApiError('Programme code must contain letters, numbers, dots, underscores or hyphens (1-30 chars).')
+    return value
+
+
+def check_course_enrolment_rules(db, offering, student, *, allow_cross_programme=False, override_reason=None):
+    """Enforce single active section per course+semester and strict Programme+Level matching."""
+    lock_resource(db, 'course_enrol', f"{offering['course_id']}:{offering['semester_id']}:{student['id']}")
+    conflict = db.execute('''SELECT o.id, o.section FROM course_enrolments ce
+        JOIN course_offerings o ON o.id=ce.offering_id
+        WHERE ce.user_id=? AND ce.active=1 AND o.course_id=? AND o.semester_id=? AND o.id!=?
+        LIMIT 1''', (student['id'], offering['course_id'], offering['semester_id'], offering['id'])).fetchone()
+    if conflict is not None:
+        return (
+            None,
+            'SECTION_CONFLICT',
+            f"Student is already actively enrolled in Section {conflict['section']} of this course for this semester. "
+            f"Withdraw them from Section {conflict['section']} before enrolling in Section {offering['section']}.",
+        )
+    course_pid = offering['programme_id']
+    student_pid = student['programme_id']
+    if course_pid is not None and student_pid != course_pid:
+        course_lbl = f"{offering['programme_level']} {offering['programme_code']}"
+        if g.user['role'] == 'admin' and allow_cross_programme:
+            if not isinstance(override_reason, str) or not override_reason.strip() or len(override_reason.strip()) > 300:
+                return (None, 'OVERRIDE_REASON_REQUIRED', 'Administrator cross-programme override requires a reason (1-300 characters).')
+            return (1, None, None)
+        if student_pid is None:
+            msg = (
+                f"Student is not assigned to a programme yet, but this course belongs to {course_lbl}. "
+                f"Assign the student to {course_lbl} first, or have an administrator approve a cross-programme override."
+            )
+        else:
+            stu_prog = db.execute('SELECT code,level FROM programmes WHERE id=?', (student_pid,)).fetchone()
+            stu_lbl = f"{stu_prog['level']} {stu_prog['code']}" if stu_prog else 'another programme'
+            msg = (
+                f"Student belongs to {stu_lbl}, but this course belongs to {course_lbl}. "
+                "Only an administrator can approve a cross-programme elective override."
+            )
+        return (None, 'PROGRAMME_MISMATCH', msg)
+    return (0, None, None)
 
 
 def structure_lock(db, exclusive=False):
@@ -73,8 +134,8 @@ def offering_access(identifier, manage=False, writable=False, lock_offering=Fals
 
 
 def require_open(row):
-    if any(row[key] is not None for key in ('archived_at', 'course_archived_at', 'semester_archived_at')):
-        raise ApiError('Restore the semester, course and offering before adding activity.', 409, 'COURSE_ARCHIVED')
+    if any(row[key] is not None for key in ('archived_at', 'course_archived_at', 'semester_archived_at', 'programme_archived_at')):
+        raise ApiError('Restore the programme, semester, course and offering before adding activity.', 409, 'COURSE_ARCHIVED')
 
 
 def session_course_open(session):
@@ -111,8 +172,85 @@ def offering_json(row):
     item['instructor_role'] = role
     item['can_manage'] = role in ('admin', 'owner', 'co_instructor')
     item['can_administer'] = role in ('admin', 'owner')
-    item['archived'] = any(row[key] is not None for key in ('archived_at', 'course_archived_at', 'semester_archived_at'))
+    item['archived'] = any(row[key] is not None for key in ('archived_at', 'course_archived_at', 'semester_archived_at', 'programme_archived_at'))
     return item
+
+
+@academics.get('/programmes')
+@require_user()
+def programmes():
+    limit, offset, _, pattern = page_request()
+    scope = request.args.get('scope', 'all')
+    if scope not in ('active', 'archived', 'all'):
+        raise ApiError('Choose active, archived or all programmes.')
+    clauses = ["(LOWER(p.code) LIKE ? ESCAPE '\\' OR LOWER(p.name) LIKE ? ESCAPE '\\' OR LOWER(p.level) LIKE ? ESCAPE '\\')"]
+    params = [pattern, pattern, pattern]
+    raw_level = request.args.get('level')
+    if raw_level:
+        clauses.append('p.level=?')
+        params.append(valid_programme_level(raw_level))
+    if scope != 'all':
+        clauses.append('p.archived_at IS NULL' if scope == 'active' else 'p.archived_at IS NOT NULL')
+    if g.user['role'] != 'admin':
+        clause, args = visibility()
+        clauses.append(
+            '(EXISTS(SELECT 1 FROM courses c JOIN course_offerings o ON o.course_id=c.id WHERE c.programme_id=p.id AND '
+            + clause + ') OR EXISTS(SELECT 1 FROM users u WHERE u.id=? AND u.programme_id=p.id))'
+        )
+        params.extend([*args, g.user['id']])
+    with read_snapshot() as db:
+        rows = list(db.execute(
+            'SELECT p.* FROM programmes p WHERE ' + ' AND '.join(clauses) + ' ORDER BY p.level,p.code,p.id LIMIT ? OFFSET ?',
+            [*params, limit + 1, offset],
+        ))
+    return jsonify({'programmes': [dict(r) for r in rows[:limit]], 'levels': list(PROGRAMME_LEVELS), 'page': page_info(rows, limit, offset)})
+
+
+@academics.post('/programmes')
+@require_user('admin')
+def create_programme():
+    data = body()
+    code = valid_programme_code(data.get('code'))
+    name = text(data, 'name')
+    level = valid_programme_level(data.get('level'))
+    identifier = uid()
+    with transaction() as db:
+        structure_lock(db, False)
+        stamp = now()
+        db.execute(
+            'INSERT INTO programmes(id,code,name,level,archived_at,created_by,created_at) VALUES(?,?,?,?,NULL,?,?)',
+            (identifier, code, name, level, g.user['id'], stamp),
+        )
+        audit(db, g.user['id'], PROGRAMME_CREATED, identifier, {'code': code, 'name': name, 'level': level}, stamp=stamp)
+    return jsonify({'id': identifier, 'code': code, 'name': name, 'level': level}), 201
+
+
+@academics.post('/programmes/<identifier>/edit')
+@require_user('admin')
+def edit_programme(identifier):
+    data = body()
+    has_code = 'code' in data and data.get('code') not in (None, '')
+    has_name = 'name' in data and data.get('name') not in (None, '')
+    has_level = 'level' in data and data.get('level') not in (None, '')
+    if not (has_code or has_name or has_level):
+        raise ApiError('Provide code, name or level to update.')
+    with transaction() as db:
+        structure_lock(db, True)
+        old = db.execute('SELECT * FROM programmes WHERE id=?', (identifier,)).fetchone()
+        if old is None:
+            raise ApiError('Programme not found.', 404, 'NOT_FOUND')
+        new_code = valid_programme_code(data['code']) if has_code else old['code']
+        new_name = text(data, 'name') if has_name else old['name']
+        new_level = valid_programme_level(data['level']) if has_level else old['level']
+        stamp = now()
+        db.execute('UPDATE programmes SET code=?,name=?,level=? WHERE id=?', (new_code, new_name, new_level, identifier))
+        audit(
+            db, g.user['id'], PROGRAMME_UPDATED, identifier,
+            {'previous': {'code': old['code'], 'name': old['name'], 'level': old['level']},
+             'new': {'code': new_code, 'name': new_name, 'level': new_level}},
+            stamp=stamp,
+        )
+    return jsonify({'ok': True})
 
 
 @academics.get('/semesters')
@@ -180,10 +318,26 @@ def edit_semester(identifier):
 @require_user('admin')
 def courses():
     limit, offset, _, pattern = page_request()
+    clauses = ["(LOWER(c.code) LIKE ? ESCAPE '\\' OR LOWER(c.title) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(p.code,'')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(p.name,'')) LIKE ? ESCAPE '\\')"]
+    params = [pattern, pattern, pattern, pattern]
+    prog_id = request.args.get('programme_id')
+    if prog_id == 'unassigned':
+        clauses.append('c.programme_id IS NULL')
+    elif prog_id:
+        clauses.append('c.programme_id=?')
+        params.append(prog_id)
+    raw_level = request.args.get('level')
+    if raw_level:
+        clauses.append('p.level=?')
+        params.append(valid_programme_level(raw_level))
     with read_snapshot() as db:
         rows = list(db.execute(
-            "SELECT * FROM courses WHERE LOWER(code) LIKE ? ESCAPE '\\' OR LOWER(title) LIKE ? ESCAPE '\\' ORDER BY code,id LIMIT ? OFFSET ?",
-            (pattern, pattern, limit+1, offset)))
+            '''SELECT c.*, p.code AS programme_code, p.name AS programme_name, p.level AS programme_level,
+                      p.archived_at AS programme_archived_at
+               FROM courses c LEFT JOIN programmes p ON p.id=c.programme_id
+               WHERE ''' + ' AND '.join(clauses) + ' ORDER BY c.code,c.id LIMIT ? OFFSET ?',
+            (*params, limit + 1, offset),
+        ))
     return jsonify({'courses': [dict(r) for r in rows[:limit]], 'page': page_info(rows, limit, offset)})
 
 
@@ -193,31 +347,61 @@ def create_course():
     data = body()
     code = text(data, 'code', 30).upper()
     title = text(data, 'title')
+    raw_pid = data.get('programme_id')
+    if isinstance(raw_pid, str):
+        programme_id = raw_pid.strip() or None
+    elif raw_pid is None:
+        programme_id = None
+    else:
+        raise ApiError('programme_id must be text.')
     identifier = uid()
     if not re.fullmatch(r'[A-Z0-9][A-Z0-9._-]{0,29}', code):
         raise ApiError('Course code must contain letters, numbers, dots, underscores or hyphens.')
     with transaction() as db:
         structure_lock(db, False)
+        if programme_id is not None:
+            if db.execute('SELECT 1 FROM programmes WHERE id=? AND archived_at IS NULL', (programme_id,)).fetchone() is None:
+                raise ApiError('Select an active programme.')
         stamp = now()
-        db.execute('INSERT INTO courses(id,code,title,archived_at,created_by,created_at) VALUES(?,?,?,NULL,?,?)',
-                   (identifier, code, title, g.user['id'], stamp))
-        audit(db, g.user['id'], COURSE_CREATED, identifier, stamp=stamp)
+        db.execute(
+            'INSERT INTO courses(id,code,title,archived_at,created_by,created_at,programme_id) VALUES(?,?,?,NULL,?,?,?)',
+            (identifier, code, title, g.user['id'], stamp, programme_id),
+        )
+        details = {'programme_id': programme_id} if programme_id is not None else {}
+        audit(db, g.user['id'], COURSE_CREATED, identifier, details, stamp=stamp)
     return jsonify({'id': identifier}), 201
 
 
 @academics.post('/courses/<identifier>/edit')
 @require_user('admin')
 def edit_course(identifier):
-    title = text(body(), 'title')
+    data = body()
+    has_title = 'title' in data and data.get('title') not in (None, '')
+    has_programme = 'programme_id' in data
+    if not has_title and not has_programme:
+        raise ApiError('Provide title or programme_id to update.')
+    new_pid = None
+    if has_programme:
+        raw_pid = data.get('programme_id')
+        if isinstance(raw_pid, str):
+            new_pid = raw_pid.strip() or None
+        elif raw_pid is not None:
+            raise ApiError('programme_id must be text or null.')
     with transaction() as db:
-        structure_lock(db, False)
+        structure_lock(db, True if has_programme else False)
         old = db.execute('SELECT * FROM courses WHERE id=?', (identifier,)).fetchone()
         if old is None:
             raise ApiError('Course not found.', 404, 'NOT_FOUND')
+        final_title = text(data, 'title') if has_title else old['title']
+        final_pid = new_pid if has_programme else old['programme_id']
+        if has_programme and final_pid is not None:
+            if db.execute('SELECT 1 FROM programmes WHERE id=? AND archived_at IS NULL', (final_pid,)).fetchone() is None:
+                raise ApiError('Select an active programme.')
         stamp = now()
-        db.execute('UPDATE courses SET title=? WHERE id=?', (title, identifier))
+        db.execute('UPDATE courses SET title=?,programme_id=? WHERE id=?', (final_title, final_pid, identifier))
         audit(db, g.user['id'], COURSE_UPDATED, identifier,
-              {'previous_title': old['title'], 'title': title}, stamp=stamp)
+              {'previous_title': old['title'], 'title': final_title,
+               'previous_programme_id': old['programme_id'], 'programme_id': final_pid}, stamp=stamp)
     return jsonify({'ok': True})
 
 
@@ -226,15 +410,29 @@ def edit_course(identifier):
 def offerings():
     limit, offset, _, pattern = page_request()
     clause, args = visibility()
-    clauses = [clause, "(LOWER(c.code) LIKE ? ESCAPE '\\' OR LOWER(c.title) LIKE ? ESCAPE '\\' OR LOWER(o.section) LIKE ? ESCAPE '\\')"]
-    args += [pattern]*3
+    clauses = [
+        clause,
+        "(LOWER(c.code) LIKE ? ESCAPE '\\' OR LOWER(c.title) LIKE ? ESCAPE '\\' OR LOWER(o.section) LIKE ? ESCAPE '\\' "
+        "OR LOWER(COALESCE(p.code,'')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(p.name,'')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(p.level,'')) LIKE ? ESCAPE '\\')",
+    ]
+    args += [pattern] * 6
     if request.args.get('semester_id'):
         clauses.append('o.semester_id=?')
         args.append(request.args['semester_id'])
+    prog_id = request.args.get('programme_id')
+    if prog_id == 'unassigned':
+        clauses.append('c.programme_id IS NULL')
+    elif prog_id:
+        clauses.append('c.programme_id=?')
+        args.append(prog_id)
+    raw_level = request.args.get('level')
+    if raw_level:
+        clauses.append('p.level=?')
+        args.append(valid_programme_level(raw_level))
     scope = request.args.get('scope', 'active')
     if scope not in ('active', 'archived', 'all'):
         raise ApiError('Choose active, archived or all courses.')
-    archived = '(o.archived_at IS NOT NULL OR c.archived_at IS NOT NULL OR t.archived_at IS NOT NULL)'
+    archived = '(o.archived_at IS NOT NULL OR c.archived_at IS NOT NULL OR t.archived_at IS NOT NULL OR p.archived_at IS NOT NULL)'
     if scope != 'all':
         clauses.append(archived if scope == 'archived' else 'NOT ' + archived)
     with read_snapshot() as db:
@@ -260,6 +458,10 @@ def create_offering():
         for table, value in (('courses', course_id), ('semesters', semester_id)):
             if not db.execute(f'SELECT 1 FROM {table} WHERE id=? AND archived_at IS NULL', (value,)).fetchone():
                 raise ApiError('Select an active course and semester.')
+        course_row = db.execute('SELECT programme_id FROM courses WHERE id=?', (course_id,)).fetchone()
+        if course_row and course_row['programme_id'] is not None:
+            if db.execute('SELECT 1 FROM programmes WHERE id=? AND archived_at IS NULL', (course_row['programme_id'],)).fetchone() is None:
+                raise ApiError('Restore the course programme before creating a new offering.', 409, 'COURSE_ARCHIVED')
         stamp = now()
         db.execute('INSERT INTO course_offerings(id,course_id,semester_id,section,professor_id,archived_at,created_at,boundary_zone) VALUES(?,?,?,?,?,NULL,?,?)',
                    (identifier, course_id, semester_id, section, professor, stamp, zone))
@@ -417,11 +619,70 @@ def roster(identifier):
         row = offering_access(identifier)
         if _instructor_role(db, row) not in ('admin', 'owner', 'co_instructor', 'ta'):
             raise ApiError('You cannot view this course roster.', 403, 'FORBIDDEN')
-        rows = list(db.execute('''SELECT u.id,u.reference,u.name,u.active AS account_active,ce.active,ce.joined_at
-         FROM course_enrolments ce JOIN users u ON u.id=ce.user_id WHERE ce.offering_id=?
-         AND (LOWER(u.name) LIKE ? ESCAPE '\\' OR LOWER(u.reference) LIKE ? ESCAPE '\\')
+        rows = list(db.execute('''SELECT u.id,u.reference,u.name,u.active AS account_active,
+          u.programme_id, p.code AS programme_code, p.name AS programme_name, p.level AS programme_level,
+          ce.active, ce.cross_programme, ce.joined_at
+         FROM course_enrolments ce JOIN users u ON u.id=ce.user_id
+         LEFT JOIN programmes p ON p.id=u.programme_id
+         WHERE ce.offering_id=?
+          AND (LOWER(u.name) LIKE ? ESCAPE '\\' OR LOWER(u.reference) LIKE ? ESCAPE '\\')
          ORDER BY u.reference,u.id LIMIT ? OFFSET ?''', (identifier, pattern, pattern, limit+1, offset)))
-    return jsonify({'students': [dict(r) for r in rows[:limit]], 'page': page_info(rows, limit, offset)})
+    items = []
+    for r in rows[:limit]:
+        item = dict(r)
+        item['cross_programme'] = bool(item['cross_programme'])
+        items.append(item)
+    return jsonify({'students': items, 'page': page_info(rows, limit, offset)})
+
+
+@academics.get('/offerings/<identifier>/eligible-students')
+@require_user('admin', 'professor')
+def eligible_students(identifier):
+    """Return active students scoped to this offering's Programme+Level who are not yet enrolled in any section of this course+semester."""
+    limit, offset, _, pattern = page_request(default=50)
+    include_other = request.args.get('include_other_programmes') == '1' and g.user['role'] == 'admin'
+    filter_prog = request.args.get('programme_id')
+    filter_level = request.args.get('level')
+    with read_snapshot() as db:
+        row = offering_access(identifier, manage=True)
+        clauses = [
+            "u.role='student'",
+            'u.active=1',
+            "(LOWER(u.name) LIKE ? ESCAPE '\\' OR LOWER(u.reference) LIKE ? ESCAPE '\\')",
+            '''NOT EXISTS(
+                SELECT 1 FROM course_enrolments ce JOIN course_offerings co ON co.id=ce.offering_id
+                WHERE ce.user_id=u.id AND ce.active=1 AND co.course_id=? AND co.semester_id=?
+            )''',
+        ]
+        params = [pattern, pattern, row['course_id'], row['semester_id']]
+        if row['programme_id'] is not None and not include_other:
+            clauses.append('u.programme_id=?')
+            params.append(row['programme_id'])
+        elif row['programme_id'] is None and g.user['role'] != 'admin':
+            clauses.append('u.programme_id IS NULL')
+        if g.user['role'] == 'admin' and (include_other or row['programme_id'] is None):
+            if filter_prog == 'unassigned':
+                clauses.append('u.programme_id IS NULL')
+            elif filter_prog:
+                clauses.append('u.programme_id=?')
+                params.append(filter_prog)
+            if filter_level:
+                clauses.append('p.level=?')
+                params.append(valid_programme_level(filter_level))
+        rows = list(db.execute(
+            '''SELECT u.id,u.reference,u.name,u.programme_id,
+                      p.code AS programme_code,p.name AS programme_name,p.level AS programme_level
+               FROM users u LEFT JOIN programmes p ON p.id=u.programme_id
+               WHERE ''' + ' AND '.join(clauses) + ' ORDER BY u.reference,u.id LIMIT ? OFFSET ?',
+            (*params, limit + 1, offset),
+        ))
+    return jsonify({
+        'students': [dict(r) for r in rows[:limit]],
+        'offering_programme_id': row['programme_id'],
+        'offering_programme_code': row['programme_code'],
+        'offering_programme_level': row['programme_level'],
+        'page': page_info(rows, limit, offset),
+    })
 
 
 @academics.post('/offerings/<identifier>/enrol')
@@ -432,24 +693,47 @@ def enrol_course(identifier):
     active = data.get('active', True)
     if type(active) is not bool:
         raise ApiError('active must be a boolean.')
+    allow_cross = data.get('allow_cross_programme', False)
+    if type(allow_cross) is not bool:
+        raise ApiError('allow_cross_programme must be a boolean.')
+    override_reason = data.get('override_reason')
+    if allow_cross and g.user['role'] != 'admin':
+        raise ApiError('Only an administrator can approve a cross-programme elective override.', 403, 'FORBIDDEN')
     lookup = get_db().execute("SELECT id FROM users WHERE reference=? AND role='student'", (reference,)).fetchone()
     extra = [lookup['id']] if lookup else []
     with transaction(extra_users=extra) as db:
-        offering_access(identifier, manage=True, writable=True, lock_offering=True)
+        row = offering_access(identifier, manage=True, writable=True, lock_offering=True)
         student = db.execute("SELECT * FROM users WHERE reference=? AND role='student'", (reference,)).fetchone()
         if student is None or (active and not student['active']):
             raise ApiError('Active student reference not found.', 404)
+        cross_programme = 0
         if not active:
             existing = db.execute('SELECT 1 FROM course_enrolments WHERE offering_id=? AND user_id=?', (identifier, student['id'])).fetchone()
             if existing is None:
                 raise ApiError('Student is not enrolled in this course.', 404)
+        else:
+            cross_programme, err_code, err_msg = check_course_enrolment_rules(
+                db, row, student, allow_cross_programme=allow_cross, override_reason=override_reason,
+            )
+            if err_code is not None:
+                status = 400 if err_code == 'OVERRIDE_REASON_REQUIRED' else 409
+                raise ApiError(err_msg, status, err_code)
         stamp = now()
-        db.execute('''INSERT INTO course_enrolments(offering_id,user_id,active,joined_at,updated_at) VALUES(?,?,?,?,?)
-          ON CONFLICT(offering_id,user_id) DO UPDATE SET active=excluded.active,updated_at=excluded.updated_at''',
-          (identifier, student['id'], int(active), stamp, stamp))
-        audit(db, g.user['id'], COURSE_ENROLLED if active else COURSE_WITHDRAWN, identifier,
-              {'student_id': student['id']}, stamp=stamp)
-    return jsonify({'ok': True})
+        if active:
+            db.execute('''INSERT INTO course_enrolments(offering_id,user_id,active,joined_at,updated_at,cross_programme) VALUES(?,?,1,?,?,?)
+              ON CONFLICT(offering_id,user_id) DO UPDATE SET active=1,updated_at=excluded.updated_at,cross_programme=excluded.cross_programme''',
+              (identifier, student['id'], stamp, stamp, cross_programme))
+        else:
+            db.execute('UPDATE course_enrolments SET active=0,updated_at=? WHERE offering_id=? AND user_id=?',
+                       (stamp, identifier, student['id']))
+        details = {'student_id': student['id']}
+        if active and cross_programme:
+            details['cross_programme'] = True
+            details['override_reason'] = override_reason.strip()
+            details['student_programme_id'] = student['programme_id']
+            details['course_programme_id'] = row['programme_id']
+        audit(db, g.user['id'], COURSE_ENROLLED if active else COURSE_WITHDRAWN, identifier, details, stamp=stamp)
+    return jsonify({'ok': True, 'cross_programme': bool(cross_programme)})
 
 
 @academics.post('/offerings/<identifier>/professor')
@@ -470,7 +754,7 @@ def assign_professor(identifier):
 @academics.post('/<kind>/<identifier>/archive')
 @require_user('admin', 'professor')
 def archive_academic(kind, identifier):
-    if kind not in ('semesters', 'courses', 'offerings'):
+    if kind not in ('programmes', 'semesters', 'courses', 'offerings'):
         raise ApiError('Unknown record.', 404)
     archived = body().get('archived')
     if type(archived) is not bool:
@@ -485,7 +769,12 @@ def archive_academic(kind, identifier):
             raise ApiError('Record not found.', 404)
         if (row['archived_at'] is not None) == archived:
             return jsonify({'ok': True, 'unchanged': True})
-        scope = {'semesters': 'o.semester_id=?', 'courses': 'o.course_id=?', 'offerings': 'o.id=?'}[kind]
+        scope = {
+            'programmes': 'o.course_id IN (SELECT id FROM courses WHERE programme_id=?)',
+            'semesters': 'o.semester_id=?',
+            'courses': 'o.course_id=?',
+            'offerings': 'o.id=?',
+        }[kind]
         stamp = now()
         if archived:
             busy = db.execute('''SELECT 1 FROM class_sessions s JOIN course_offerings o ON o.id=s.offering_id WHERE ''' + scope + '''
@@ -688,6 +977,7 @@ def offering_overview(identifier):
         student_rows = list(db.execute(
             'WITH records AS (' + record_query(s_clauses) + ''')
             SELECT u.id,u.reference,u.name,u.active,
+                   p.code AS programme_code,p.level AS programme_level,
                    COUNT(r.session_id) AS sessions,
                    COALESCE(SUM(CASE WHEN r.result='PRESENT' AND r.timing='ON_TIME' THEN 1 ELSE 0 END),0) AS present_on_time,
                    COALESCE(SUM(CASE WHEN r.result='PRESENT' AND r.timing='LATE' THEN 1 ELSE 0 END),0) AS present_late,
@@ -696,10 +986,11 @@ def offering_overview(identifier):
                    COALESCE(SUM(CASE WHEN r.user_id IS NOT NULL AND r.result IS NULL THEN 1 ELSE 0 END),0) AS incomplete,
                    COALESCE(SUM(COALESCE(r.open_review,0)),0) AS open_reviews
             FROM users u
+            LEFT JOIN programmes p ON p.id=u.programme_id
             LEFT JOIN records r ON r.user_id=u.id
             WHERE (LOWER(u.name) LIKE ? ESCAPE '\\' OR LOWER(u.reference) LIKE ? ESCAPE '\\')
               AND ''' + membership_clause + '''
-            GROUP BY u.id,u.reference,u.name,u.active
+            GROUP BY u.id,u.reference,u.name,u.active,p.code,p.level
             HAVING ''' + status_having + '''
             ORDER BY u.reference,u.id
             LIMIT ? OFFSET ?''',
@@ -710,6 +1001,8 @@ def offering_overview(identifier):
             'reference': r['reference'],
             'name': r['name'],
             'active': bool(r['active']),
+            'programme_code': r['programme_code'],
+            'programme_level': r['programme_level'],
             'sessions': r['sessions'],
             'present_on_time': r['present_on_time'],
             'present_late': r['present_late'],
@@ -754,7 +1047,8 @@ def course_register(identifier):
             'SELECT s.id,s.title,s.held_on FROM class_sessions s WHERE ' + scope +
             ' ORDER BY CASE WHEN s.held_on IS NULL THEN 1 ELSE 0 END,s.held_on DESC,s.created_at DESC,s.id LIMIT 11 OFFSET ?',
             [*args, session_offset]))
-        users = list(db.execute("""SELECT u.id,u.reference,u.name FROM users u WHERE
+        users = list(db.execute("""SELECT u.id,u.reference,u.name,p.code AS programme_code,p.level AS programme_level
+          FROM users u LEFT JOIN programmes p ON p.id=u.programme_id WHERE
           (LOWER(u.name) LIKE ? ESCAPE '\\' OR LOWER(u.reference) LIKE ? ESCAPE '\\')
           AND EXISTS(SELECT 1 FROM enrolments e JOIN class_sessions s ON s.id=e.session_id WHERE e.user_id=u.id AND """ + scope +
           ') ORDER BY u.reference,u.id LIMIT ? OFFSET ?', [pattern, pattern, *args, limit+1, offset]))

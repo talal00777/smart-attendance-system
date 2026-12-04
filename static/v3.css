@@ -1632,7 +1632,8 @@ tr:first-child th {
   color: var(--ink-muted);
 }
 
-.roster-entry {
+.roster-entry,
+.cohort-entry {
   display: flex;
   justify-content: space-between;
   align-items: center;
@@ -1642,7 +1643,8 @@ tr:first-child th {
   border-bottom: 1px solid var(--border);
 }
 
-.roster-entry:last-child {
+.roster-entry:last-child,
+.cohort-entry:last-child {
   border-bottom: none;
 }
 
@@ -1825,7 +1827,8 @@ tr:first-child th {
     font-size: 28px;
   }
 
-  .roster-entry {
+  .roster-entry,
+  .cohort-entry {
     flex-direction: column;
     align-items: flex-start;
   }

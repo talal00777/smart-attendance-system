@@ -242,7 +242,8 @@
           <form id="user-form">
             <label>Student/staff reference<input name="reference" required maxlength="120"></label>
             <label>Display name<input name="name" required maxlength="120"></label>
-            <label>Role<select name="role"><option value="student">Student</option><option value="professor">Professor</option><option value="admin">Administrator</option></select></label>
+            <label>Role<select name="role" id="user-role-select"><option value="student">Student</option><option value="professor">Professor</option><option value="admin">Administrator</option></select></label>
+            <label id="user-programme-field">Programme &amp; level (students)<select name="programme_id" id="user-programme-select"><option value="">Unassigned</option></select></label>
             <details>
               <summary>Invitation lifetime (default 15 minutes)</summary>
               <div class="details-body">
@@ -255,8 +256,9 @@
         </article>
         <article class="card">
           <h2>Bulk provision accounts (CSV)</h2>
-          <p>Format: <code>reference,name,role</code> (one per line, up to 500 accounts).</p>
+          <p>Format: <code>reference,name,role</code> or <code>reference,name,role,programme_code,level</code> (up to 500 accounts).</p>
           <form id="bulk-user-form">
+            <label>Default programme &amp; level (students)<select name="programme_id" id="bulk-user-programme-select"><option value="">Unassigned (or per-row CSV)</option></select></label>
             <label>Account CSV<textarea name="csv" rows="5" required placeholder="stu-101,Alex Kim,student&#10;stu-102,Sam Patel,student"></textarea></label>
             <label>Invitation lifetime<select name="ttl_seconds"><option value="86400">24 hours</option><option value="259200">72 hours</option><option value="900">15 minutes</option></select></label>
             <label class="check"><input type="checkbox" name="skip_existing">Skip existing references</label>

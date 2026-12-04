@@ -20,6 +20,7 @@ from .audit_events import (
     STUDENT_ENROLLED,
     STUDENT_REACTIVATED,
     USER_DEACTIVATED,
+    USER_PROGRAMME_UPDATED,
     USER_REACTIVATED,
     USER_UPDATED,
     WINDOW_CANCELLED,
@@ -27,7 +28,7 @@ from .audit_events import (
     WINDOW_OPENED,
 )
 from .auth import create_user, invite_user
-from .academics import offering_access, session_course_open, structure_lock, iso_date, valid_zone_key
+from .academics import offering_access, session_course_open, structure_lock, iso_date, valid_zone_key, valid_programme_level
 from .common import ApiError, audit, body, limited, now, number, require_user, session_access, text, uid, page_request, page_info
 from .db import get_db, read_snapshot, transaction, dialect_sql, lock_resource
 
@@ -49,31 +50,154 @@ def users():
     if role not in ('all', 'admin', 'professor', 'student') or active not in ('all', 'active', 'inactive'):
         raise ApiError('Invalid account filter.')
     clauses = []; values = []
-    if role != 'all': clauses.append('role=?'); values.append(role)
-    if active != 'all': clauses.append('active=?'); values.append(int(active == 'active'))
+    if role != 'all': clauses.append('u.role=?'); values.append(role)
+    if active != 'all': clauses.append('u.active=?'); values.append(int(active == 'active'))
+    raw_level = request.args.get('level')
+    if raw_level:
+        clauses.append('p.level=?')
+        values.append(valid_programme_level(raw_level))
+    prog_id = request.args.get('programme_id')
+    if prog_id == 'unassigned':
+        clauses.append('u.programme_id IS NULL')
+    elif prog_id:
+        clauses.append('u.programme_id=?')
+        values.append(prog_id)
+    semester_id = request.args.get('semester_id')
+    if semester_id:
+        clauses.append('EXISTS(SELECT 1 FROM course_enrolments ce JOIN course_offerings o ON o.id=ce.offering_id WHERE ce.user_id=u.id AND ce.active=1 AND o.semester_id=?)')
+        values.append(semester_id)
+    course_id = request.args.get('course_id')
+    if course_id:
+        clauses.append('EXISTS(SELECT 1 FROM course_enrolments ce JOIN course_offerings o ON o.id=ce.offering_id WHERE ce.user_id=u.id AND ce.active=1 AND o.course_id=?)')
+        values.append(course_id)
+    offering_id = request.args.get('offering_id')
+    if offering_id:
+        clauses.append('EXISTS(SELECT 1 FROM course_enrolments ce WHERE ce.user_id=u.id AND ce.active=1 AND ce.offering_id=?)')
+        values.append(offering_id)
     if query:
-        clauses.append("(LOWER(name) LIKE ? ESCAPE '\\' OR LOWER(reference) LIKE ? ESCAPE '\\')")
+        clauses.append("(LOWER(u.name) LIKE ? ESCAPE '\\' OR LOWER(u.reference) LIKE ? ESCAPE '\\')")
         values.extend((pattern, pattern))
     where = ' WHERE ' + ' AND '.join(clauses) if clauses else ''
     with read_snapshot() as db:
-        rows = db.execute('SELECT id,reference,name,role,active FROM users' + where + ' ORDER BY name,id LIMIT ? OFFSET ?',
-                          (*values, limit+1, offset)).fetchall()
-    return jsonify({'users': [dict(r) for r in rows[:limit]], 'page': page_info(rows, limit, offset)})
+        rows = db.execute(
+            '''SELECT u.id,u.reference,u.name,u.role,u.active,u.programme_id,
+                      p.code AS programme_code,p.name AS programme_name,p.level AS programme_level
+               FROM users u LEFT JOIN programmes p ON p.id=u.programme_id''' + where +
+            ' ORDER BY u.name,u.id LIMIT ? OFFSET ?',
+            (*values, limit + 1, offset),
+        ).fetchall()
+        selected = rows[:limit]
+        enrol_map = defaultdict(list)
+        student_ids = [r['id'] for r in selected if r['role'] == 'student']
+        if student_ids:
+            ph = ','.join('?' for _ in student_ids)
+            for er in db.execute(
+                f'''SELECT ce.user_id, o.id AS offering_id, c.code, o.section, t.label AS semester_label, ce.cross_programme
+                    FROM course_enrolments ce JOIN course_offerings o ON o.id=ce.offering_id
+                    JOIN courses c ON c.id=o.course_id JOIN semesters t ON t.id=o.semester_id
+                    WHERE ce.active=1 AND ce.user_id IN ({ph})
+                    ORDER BY t.starts_on DESC, c.code, o.section''',
+                student_ids,
+            ):
+                enrol_map[er['user_id']].append({
+                    'offering_id': er['offering_id'],
+                    'code': er['code'],
+                    'section': er['section'],
+                    'semester_label': er['semester_label'],
+                    'cross_programme': bool(er['cross_programme']),
+                })
+    items = []
+    for r in selected:
+        item = dict(r)
+        if item['role'] == 'student':
+            item['enrolments'] = enrol_map.get(item['id'], [])
+        items.append(item)
+    return jsonify({'users': items, 'page': page_info(rows, limit, offset)})
 
 
 @management.post('/users/<user_id>/edit')
 @require_user('admin')
 def edit_user(user_id):
-    name = text(body(), 'name')
+    data = body()
+    has_name = 'name' in data and data.get('name') not in (None, '')
+    has_programme = 'programme_id' in data
+    if not has_name and not has_programme:
+        raise ApiError('Provide name or programme_id to update.')
+    new_pid = None
+    if has_programme:
+        raw_pid = data.get('programme_id')
+        if isinstance(raw_pid, str):
+            new_pid = raw_pid.strip() or None
+        elif raw_pid is not None:
+            raise ApiError('programme_id must be text or null.')
     with transaction(extra_users=[user_id]) as db:
         old = db.execute('SELECT * FROM users WHERE id=?', (user_id,)).fetchone()
         if old is None:
             raise ApiError('Account not found.', 404, 'NOT_FOUND')
+        final_name = text(data, 'name') if has_name else old['name']
+        final_pid = old['programme_id']
+        if has_programme:
+            if old['role'] != 'student' and new_pid is not None:
+                raise ApiError('Only student accounts can be assigned to a programme.')
+            if new_pid is not None:
+                if db.execute('SELECT 1 FROM programmes WHERE id=? AND archived_at IS NULL', (new_pid,)).fetchone() is None:
+                    raise ApiError('Select an active programme.')
+            final_pid = new_pid
         stamp = now()
-        db.execute('UPDATE users SET name=? WHERE id=?', (name, user_id))
-        audit(db, g.user['id'], USER_UPDATED, user_id,
-              {'previous_name': old['name'], 'name': name}, stamp=stamp)
+        db.execute('UPDATE users SET name=?,programme_id=? WHERE id=?', (final_name, final_pid, user_id))
+        if has_name and final_name != old['name']:
+            audit(db, g.user['id'], USER_UPDATED, user_id,
+                  {'previous_name': old['name'], 'name': final_name}, stamp=stamp)
+        if has_programme and final_pid != old['programme_id']:
+            audit(db, g.user['id'], USER_PROGRAMME_UPDATED, user_id,
+                  {'previous_programme_id': old['programme_id'], 'programme_id': final_pid}, stamp=stamp)
     return jsonify({'ok': True})
+
+
+@management.post('/users/bulk-programme')
+@require_user('admin')
+def bulk_assign_programme():
+    """Assign a batch of student accounts (by user_ids or references) to a Programme + Level."""
+    data = body()
+    raw_pid = data.get('programme_id')
+    if isinstance(raw_pid, str):
+        programme_id = raw_pid.strip() or None
+    elif raw_pid is None:
+        programme_id = None
+    else:
+        raise ApiError('programme_id must be text or null.')
+    raw_ids = data.get('user_ids')
+    raw_refs = data.get('references')
+    if raw_ids is not None and (not isinstance(raw_ids, list) or not 1 <= len(raw_ids) <= 500):
+        raise ApiError('user_ids must be a list of 1 to 500 IDs.')
+    if raw_refs is not None and (not isinstance(raw_refs, list) or not 1 <= len(raw_refs) <= 500):
+        raise ApiError('references must be a list of 1 to 500 student references.')
+    if raw_ids is None and raw_refs is None:
+        raise ApiError('Provide user_ids or references.')
+    if raw_ids is not None:
+        targets = list(dict.fromkeys(v.strip() for v in raw_ids if isinstance(v, str) and v.strip()))
+        key_col = 'id'
+    else:
+        targets = list(dict.fromkeys(v.strip() for v in raw_refs if isinstance(v, str) and v.strip()))
+        key_col = 'reference'
+    if not targets:
+        raise ApiError('Provide at least one student.')
+    ph = ','.join('?' for _ in targets)
+    pre = get_db().execute(f"SELECT id FROM users WHERE role='student' AND {key_col} IN ({ph})", targets).fetchall()
+    extra = [r['id'] for r in pre]
+    updated = []
+    with transaction(extra_users=extra) as db:
+        if programme_id is not None:
+            if db.execute('SELECT 1 FROM programmes WHERE id=? AND archived_at IS NULL', (programme_id,)).fetchone() is None:
+                raise ApiError('Select an active programme.')
+        rows = db.execute(f"SELECT id,reference,programme_id FROM users WHERE role='student' AND {key_col} IN ({ph})", targets).fetchall()
+        stamp = now()
+        for r in rows:
+            db.execute('UPDATE users SET programme_id=? WHERE id=?', (programme_id, r['id']))
+            updated.append(r['reference'])
+        audit(db, g.user['id'], USER_PROGRAMME_UPDATED, 'users',
+              {'programme_id': programme_id, 'updated_count': len(updated)}, stamp=stamp)
+    return jsonify({'ok': True, 'updated': updated})
 
 
 @management.post('/users/<user_id>/status')
@@ -117,8 +241,12 @@ def account_status(user_id):
 def add_user():
     data = body()
     ttl = data.get('ttl_seconds')
+    programme_id = data.get('programme_id')
     with transaction() as db:
-        identifier, invitation = create_user(db, text(data, 'reference'), text(data, 'name'), text(data, 'role'), g.user['id'], ttl=ttl)
+        identifier, invitation = create_user(
+            db, text(data, 'reference'), text(data, 'name'), text(data, 'role'),
+            g.user['id'], ttl=ttl, programme_id=programme_id,
+        )
     effective_ttl = int(ttl if ttl is not None else current_app.config.get('INVITATION_TTL_SECONDS', 900))
     return jsonify({'id': identifier, 'invitation': invitation, 'expires_in': effective_ttl}), 201
 
@@ -286,8 +414,12 @@ def sessions(session_id=None):
                 o_ph = ','.join('?' for _ in offering_ids)
                 for ctx in db.execute(f'''SELECT o.id,c.code,c.title AS course_title,o.section,t.label AS semester_label,
                     o.boundary_zone AS offering_boundary_zone,
-                    o.archived_at AS offering_archived,c.archived_at AS course_archived,t.archived_at AS semester_archived
-                    FROM course_offerings o JOIN courses c ON c.id=o.course_id JOIN semesters t ON t.id=o.semester_id
+                    p.code AS programme_code,p.name AS programme_name,p.level AS programme_level,
+                    o.archived_at AS offering_archived,c.archived_at AS course_archived,t.archived_at AS semester_archived,
+                    p.archived_at AS programme_archived
+                    FROM course_offerings o JOIN courses c ON c.id=o.course_id
+                    LEFT JOIN programmes p ON p.id=c.programme_id
+                    JOIN semesters t ON t.id=o.semester_id
                     WHERE o.id IN ({o_ph})''', offering_ids):
                     contexts[ctx['id']] = dict(ctx)
             if g.user['role'] == 'student':
@@ -308,7 +440,7 @@ def sessions(session_id=None):
                 ctx = dict(contexts[row['offering_id']])
                 ctx.pop('id', None)
                 item['course'] = ctx
-                item['course_archived'] = any(ctx[k] is not None for k in ('offering_archived', 'course_archived', 'semester_archived'))
+                item['course_archived'] = any(ctx[k] is not None for k in ('offering_archived', 'course_archived', 'semester_archived', 'programme_archived'))
             if g.user['role'] == 'student':
                 item['attendance'], dirty = assessments[(g.user['id'], row['id'])]
                 item['review_request'] = student_reviews.get(row['id'])
@@ -521,7 +653,9 @@ def roster(session_id):
     with read_snapshot() as db:
         session_access(session_id, manage=True)
         stamp = now()
-        students = db.execute('''SELECT u.id,u.reference,u.name,r.reason AS review_reason FROM users u JOIN enrolments e ON e.user_id=u.id
+        students = db.execute('''SELECT u.id,u.reference,u.name,p.code AS programme_code,p.level AS programme_level,
+            r.reason AS review_reason FROM users u JOIN enrolments e ON e.user_id=u.id
+            LEFT JOIN programmes p ON p.id=u.programme_id
             LEFT JOIN review_requests r ON r.user_id=u.id AND r.session_id=e.session_id AND r.open=1
             WHERE e.session_id=? AND (LOWER(u.name) LIKE ? ESCAPE '\\' OR LOWER(u.reference) LIKE ? ESCAPE '\\')
             ORDER BY u.name,u.id LIMIT ? OFFSET ?''', (session_id, pattern, pattern, limit+1, offset)).fetchall()

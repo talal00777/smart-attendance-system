@@ -1,12 +1,13 @@
--- PostgreSQL schema 5. Epoch seconds are DOUBLE PRECISION to preserve the
+-- PostgreSQL schema 6. Epoch seconds are DOUBLE PRECISION to preserve the
 -- existing timestamp contract and exact five/sixty-second arithmetic.
 -- Boolean flags remain checked SMALLINT/INTEGER values for API/data parity.
-CREATE TABLE v3_metadata (version INTEGER PRIMARY KEY CHECK(version=5));
-INSERT INTO v3_metadata VALUES(5);
+CREATE TABLE v3_metadata (version INTEGER PRIMARY KEY CHECK(version=6));
+INSERT INTO v3_metadata VALUES(6);
 CREATE TABLE users (
  id TEXT PRIMARY KEY, reference TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
  role TEXT NOT NULL CHECK(role IN ('student','professor','admin')),
- active SMALLINT NOT NULL DEFAULT 1 CHECK(active IN (0,1)), created_at DOUBLE PRECISION NOT NULL
+ active SMALLINT NOT NULL DEFAULT 1 CHECK(active IN (0,1)), created_at DOUBLE PRECISION NOT NULL,
+ programme_id TEXT
 );
 CREATE TABLE invitations (
  hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id),
@@ -42,6 +43,14 @@ CREATE TABLE boundaries (
  polygon_json TEXT,
  active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1))
 );
+CREATE TABLE programmes (
+ id TEXT PRIMARY KEY, code TEXT NOT NULL, name TEXT NOT NULL,
+ level TEXT NOT NULL CHECK(level IN ('Foundation','Diploma','BSc','BA','MSc','MA','PhD')),
+ archived_at DOUBLE PRECISION, created_by TEXT NOT NULL REFERENCES users(id), created_at DOUBLE PRECISION NOT NULL,
+ UNIQUE(code,level)
+);
+ALTER TABLE users ADD CONSTRAINT users_programme_fk FOREIGN KEY (programme_id) REFERENCES programmes(id);
+CREATE INDEX programme_level_code ON programmes(level,code,id);
 CREATE TABLE semesters (
  id TEXT PRIMARY KEY, label TEXT NOT NULL, starts_on TEXT NOT NULL, ends_on TEXT NOT NULL,
  archived_at DOUBLE PRECISION, created_by TEXT NOT NULL REFERENCES users(id), created_at DOUBLE PRECISION NOT NULL,
@@ -49,7 +58,8 @@ CREATE TABLE semesters (
 );
 CREATE TABLE courses (
  id TEXT PRIMARY KEY, code TEXT NOT NULL UNIQUE, title TEXT NOT NULL, archived_at DOUBLE PRECISION,
- created_by TEXT NOT NULL REFERENCES users(id), created_at DOUBLE PRECISION NOT NULL
+ created_by TEXT NOT NULL REFERENCES users(id), created_at DOUBLE PRECISION NOT NULL,
+ programme_id TEXT REFERENCES programmes(id)
 );
 CREATE TABLE course_offerings (
  id TEXT PRIMARY KEY, course_id TEXT NOT NULL REFERENCES courses(id), semester_id TEXT NOT NULL REFERENCES semesters(id),
@@ -67,7 +77,8 @@ CREATE INDEX offering_instructor_user ON offering_instructors(user_id,offering_i
 CREATE TABLE course_enrolments (
  offering_id TEXT NOT NULL REFERENCES course_offerings(id), user_id TEXT NOT NULL REFERENCES users(id),
  active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1)), joined_at DOUBLE PRECISION NOT NULL,
- updated_at DOUBLE PRECISION NOT NULL, PRIMARY KEY(offering_id,user_id)
+ updated_at DOUBLE PRECISION NOT NULL, cross_programme INTEGER NOT NULL DEFAULT 0 CHECK(cross_programme IN (0,1)),
+ PRIMARY KEY(offering_id,user_id)
 );
 CREATE INDEX offering_professor ON course_offerings(professor_id,semester_id,id);
 CREATE INDEX offering_semester ON course_offerings(semester_id,course_id,id);
@@ -149,3 +160,5 @@ CREATE INDEX IF NOT EXISTS qr_expires ON qr_tokens(expires_at);
 CREATE INDEX IF NOT EXISTS challenge_expires ON auth_challenges(expires_at);
 CREATE INDEX IF NOT EXISTS rate_started ON rate_limits(started_at);
 CREATE INDEX IF NOT EXISTS login_credential ON login_sessions(user_id,credential_id,expires_at);
+CREATE INDEX IF NOT EXISTS course_programme ON courses(programme_id,code,id);
+CREATE INDEX IF NOT EXISTS user_programme_role ON users(role,programme_id,active,name,id);
