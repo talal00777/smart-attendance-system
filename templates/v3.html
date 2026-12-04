@@ -56,6 +56,7 @@
         <form id="trial-register-form">
           <label>Full name<input name="name" id="trial-name" required maxlength="120" autocomplete="name"></label>
           <label>Neptun code<input name="reference" id="trial-reference" required maxlength="30" autocomplete="off"></label>
+          <label id="trial-programme-field" hidden>Programme &amp; level<select name="programme_id" id="trial-programme-select"></select></label>
           <details><summary>Optional device label</summary><div class="details-body"><label>Device label<input name="label" id="trial-device-label" maxlength="80"></label></div></details>
           <button>Register with passkey</button>
         </form>

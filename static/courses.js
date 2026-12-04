@@ -321,23 +321,28 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
         await loadRoster();
         if (reloadEligible) await reloadEligible();
       }));
-      if (user.role === 'admin') {
-        enrolRow.append(action('Enrol all registered students', async () => {
-          const refs = [];
-          let offset = 0;
-          while (refs.length < 500) {
-            const pageRes = await api(`/users?role=student&active=active&limit=100&offset=${offset}`);
-            for (const u of pageRes.users) refs.push(u.reference);
-            if (!pageRes.page?.has_more || !pageRes.users.length) break;
-            offset = pageRes.page.next_offset;
-          }
-          if (!refs.length) { notice('No registered student accounts found yet.', true); return; }
-          if (!await confirmAction(`Enrol all ${refs.length} active registered student(s) into ${o.code} (Section ${o.section})?`)) return;
-          const res = await api(`/offerings/${o.id}/enrol/bulk`, { references: refs });
-          notice(`Enrolled ${res.enrolled.length} student(s) into ${o.code}.`);
-          await loadRoster();
-        }, 'quiet'));
-      }
+      enrolRow.append(action('Enrol all eligible cohort students', async () => {
+        const refs = [];
+        let offset = 0;
+        while (refs.length < 500) {
+          const pageRes = await api(`/offerings/${o.id}/eligible-students?limit=100&offset=${offset}`);
+          for (const u of pageRes.students || []) refs.push(u.reference);
+          if (!pageRes.page?.has_more || !(pageRes.students || []).length) break;
+          offset = pageRes.page.next_offset;
+        }
+        if (!refs.length) {
+          notice(prog ? `No remaining eligible ${prog} students found for Section ${o.section}.` : 'No remaining eligible unassigned students found.', true);
+          return;
+        }
+        const cohortTag = prog ? `eligible ${prog}` : 'eligible unassigned';
+        if (!await confirmAction(`Enrol all ${refs.length} ${cohortTag} student(s) into ${o.code} (Section ${o.section})?`)) return;
+        const res = await api(`/offerings/${o.id}/enrol/bulk`, { references: refs });
+        const parts = [`Enrolled ${res.enrolled.length} student(s) into ${o.code} (Section ${o.section}).`];
+        if (res.rejected?.length) parts.push(`Skipped ${res.rejected.length} ineligible/conflicting.`);
+        notice(parts.join(' '));
+        await loadRoster();
+        if (reloadEligible) await reloadEligible();
+      }, 'quiet'));
       card.append(enrolRow);
 
       const eligibleDetails = el('details');

@@ -386,13 +386,41 @@ function clearPendingTrialReg() {
   pendingTrialReg = null;
   if ($('#trial-passkey-retry')) $('#trial-passkey-retry').hidden = true;
 }
+async function loadTrialProgrammes() {
+  const wrap = $('#trial-programme-field');
+  const select = $('#trial-programme-select');
+  if (!wrap || !select) return;
+  try {
+    const res = await api('/trial/programmes');
+    const progs = res.programmes || [];
+    select.replaceChildren();
+    if (!progs.length) {
+      wrap.hidden = true;
+      select.required = false;
+      return;
+    }
+    const blank = el('option', 'Choose your programme & level…');
+    blank.value = '';
+    select.append(blank);
+    for (const p of progs) {
+      const opt = el('option', `${p.level} · ${p.code} — ${p.name}`);
+      opt.value = p.id;
+      select.append(opt);
+    }
+    select.required = true;
+    wrap.hidden = false;
+  } catch {
+    wrap.hidden = true;
+    select.required = false;
+  }
+}
+
 bind('#trial-register-form', async form => {
   clearPendingTrialReg();
   const values = formData(form);
-  const { challenge_id, options } = await api('/auth/trial-register/options', {
-    name: values.name,
-    reference: values.reference,
-  });
+  const req = { name: values.name, reference: values.reference };
+  if (values.programme_id) req.programme_id = values.programme_id;
+  const { challenge_id, options } = await api('/auth/trial-register/options', req);
   const expiresAtMs = performance.now() + 55000;
   notice('Complete the device passkey setup now (under 60 seconds); keep this tab open.', false, true);
   try {
@@ -2927,6 +2955,7 @@ window.addEventListener('unhandledrejection', event => {
 });
 async function boot() {
   updateBrowserCompatWarning();
+  loadTrialProgrammes();
   cachedExportSections = {};
   exportPreviewSequence++;
   try { me = await api('/me'); }
