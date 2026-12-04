@@ -760,6 +760,38 @@ function makeDashTile(iconName, category, title, description, buttons) {
   return card;
 }
 
+async function refreshStudentDashboardLive(ticket = routeGeneration) {
+  const data = await api('/sessions?scope=active&limit=25&offset=0');
+  if (ticket !== routeGeneration || !me || me.role !== 'student' || currentRoute.page !== 'dashboard') return;
+  const slot = $('#dashboard-live-slot');
+  if (!slot) return;
+  const live = (data.sessions || []).filter(s => !s.cancelled && s.windows.some(w => w.open));
+  slot.replaceChildren();
+  if (!live.length) return;
+  const liveCard = el('article', undefined, 'card live-card');
+  liveCard.append(el('span', 'LIVE NOW', 'block-tag'), el('h3', 'Open attendance checkpoints'));
+  for (const s of live) {
+    const openWindows = s.windows.filter(w => w.open);
+    const doneStages = s.attendance?.checkpoints || [];
+    const unverifiedOpen = openWindows.filter(w => !doneStages.includes(w.stage));
+    const verifiedOpen = openWindows.filter(w => doneStages.includes(w.stage));
+    const row = el('div', undefined, 'roster-entry');
+    const left = el('div', undefined, 'roster-row-meta');
+    const prefix = s.course ? `${s.course.code} (${s.course.section}) · ` : '';
+    left.append(el('span', `${prefix}${s.held_on ? s.held_on + ' · ' : ''}${s.title}`));
+    if (unverifiedOpen.length) {
+      left.append(el('span', `${unverifiedOpen.map(w => w.stage).join(' / ')} open · Scan now`, 'badge pending'));
+    } else if (verifiedOpen.length) {
+      left.append(el('span', `${verifiedOpen.map(w => w.stage).join(' / ')} verified`, 'badge'));
+    }
+    const link = el('a', unverifiedOpen.length ? 'Open session & verify' : 'View session', unverifiedOpen.length ? 'button-link' : 'button-link quiet');
+    link.href = `/sessions/${encodeURIComponent(s.id)}`;
+    row.append(left, link);
+    liveCard.append(row);
+  }
+  slot.append(liveCard);
+}
+
 async function renderDashboard(ticket) {
   const container = $('#page-dashboard');
   container.replaceChildren();
@@ -774,37 +806,15 @@ async function renderDashboard(ticket) {
         { label: 'Passkeys & data export', href: '/account', quiet: true },
       ]),
     );
-    container.append(grid);
+    const liveSlot = el('div');
+    liveSlot.id = 'dashboard-live-slot';
+    liveSlot.setAttribute('aria-live', 'polite');
+    container.append(liveSlot, grid);
     container.hidden = false;
     try {
-      const data = await api('/sessions?scope=active&limit=25&offset=0');
-      if (ticket !== routeGeneration) return;
-      const live = (data.sessions || []).filter(s => !s.cancelled && s.windows.some(w => w.open));
-      if (live.length) {
-        const liveCard = el('article', undefined, 'card live-card');
-        liveCard.append(el('span', 'LIVE NOW', 'block-tag'), el('h3', 'Open attendance checkpoints'));
-        for (const s of live) {
-          const openWindows = s.windows.filter(w => w.open);
-          const doneStages = s.attendance?.checkpoints || [];
-          const unverifiedOpen = openWindows.filter(w => !doneStages.includes(w.stage));
-          const verifiedOpen = openWindows.filter(w => doneStages.includes(w.stage));
-          const row = el('div', undefined, 'roster-entry');
-          const left = el('div', undefined, 'roster-row-meta');
-          const prefix = s.course ? `${s.course.code} (${s.course.section}) · ` : '';
-          left.append(el('span', `${prefix}${s.held_on ? s.held_on + ' · ' : ''}${s.title}`));
-          if (unverifiedOpen.length) {
-            left.append(el('span', `${unverifiedOpen.map(w => w.stage).join(' / ')} open · Scan now`, 'badge pending'));
-          } else if (verifiedOpen.length) {
-            left.append(el('span', `${verifiedOpen.map(w => w.stage).join(' / ')} verified`, 'badge'));
-          }
-          const link = el('a', unverifiedOpen.length ? 'Open session & verify' : 'View session', unverifiedOpen.length ? 'button-link' : 'button-link quiet');
-          link.href = `/sessions/${encodeURIComponent(s.id)}`;
-          row.append(left, link);
-          liveCard.append(row);
-        }
-        container.prepend(liveCard);
-      }
+      await refreshStudentDashboardLive(ticket);
     } catch { /* Non-fatal dashboard live check */ }
+    if (ticket === routeGeneration) updatePolling(false);
     return;
   } else if (me.role === 'professor') {
     setHeader('FACULTY WORKSPACE', `Welcome, ${me.name}`);
@@ -921,6 +931,7 @@ async function renderRoute() {
     setHeader('CLASS SESSION', 'Loading session…', [{ label: 'Dashboard', href: '/' }, { label: 'Session' }]);
     if (me.role === 'student') {
       await showStudentSession(parsed.sessionId);
+      if (ticket === routeGeneration) updatePolling(false);
     } else {
       await showSession(parsed.sessionId);
     }
@@ -1040,26 +1051,58 @@ async function configureSessionForm(offering) {
 }
 
 /* Camera & Student Checkpoint Verification */
+let cameraStarting = false, cameraStartToken = 0, studentCanOpenCamera = true;
 function stopCamera() {
+  cameraStartToken++;
   if (scanner) { scanner.destroy(); scanner = null; }
   if ($('#camera-stage')) $('#camera-stage').hidden = true;
   $('#stop-camera').hidden = true;
 }
+async function openQrScanner(token) {
+  $('#camera-stage').hidden = false;
+  $('#stop-camera').hidden = false;
+  const instance = new QrScanner($('#camera-view'), result => { if (!processing) verifyCheckpoint(result.data); },
+    { returnDetailedScanResult: true, preferredCamera: 'environment', maxScansPerSecond: 10 });
+  scanner = instance;
+  try {
+    await instance.start();
+  } catch (err) {
+    if (scanner === instance) scanner = null;
+    try { instance.destroy(); } catch { /* Ignore cleanup failure on aborted camera stream. */ }
+    throw err;
+  }
+  if (token !== cameraStartToken) {
+    if (scanner === instance) scanner = null;
+    try { instance.destroy(); } catch { /* Ignore cleanup failure on cancelled startup. */ }
+    return false;
+  }
+  return true;
+}
 $('#stop-camera').addEventListener('click', stopCamera);
 $('#camera').addEventListener('click', async () => {
+  if (cameraStarting || processing) return;
+  const camBtn = $('#camera');
+  cameraStarting = true;
+  camBtn.disabled = true;
   try {
     stopCamera();
+    const token = ++cameraStartToken;
     if (!navigator.mediaDevices?.getUserMedia) {
       throw Object.assign(
         new Error('Camera access requires Safari on iPhone or Chrome on Android over HTTPS. Open this link in your main browser or ask your instructor for in-person verification.'),
         { name: 'UnsupportedBrowserError' },
       );
     }
-    $('#camera-stage').hidden = false;
-    $('#stop-camera').hidden = false;
-    scanner = new QrScanner($('#camera-view'), result => { if (!processing) verifyCheckpoint(result.data); },
-      { returnDetailedScanResult: true, preferredCamera: 'environment', maxScansPerSecond: 10 });
-    await scanner.start();
+    try {
+      await openQrScanner(token);
+    } catch (firstError) {
+      if (firstError?.name !== 'AbortError' || token !== cameraStartToken) throw firstError;
+      await new Promise(resolve => setTimeout(resolve, 250));
+      if (token !== cameraStartToken) return;
+      if (await openQrScanner(token)) {
+        reportClientDiagnostic('camera_open', 'Recovered', 'abort_retry_succeeded');
+      }
+    }
   } catch (error) {
     stopCamera();
     const errName = error?.name || '';
@@ -1072,6 +1115,9 @@ $('#camera').addEventListener('click', async () => {
           ? 'No camera was detected on this device. Ask your instructor for in-person verification.'
           : `Camera unavailable: ${error.message || error}`;
     notice(msg, true, true);
+  } finally {
+    cameraStarting = false;
+    if (camBtn && !camBtn.hidden) camBtn.disabled = !studentCanOpenCamera;
   }
 });
 
@@ -1089,11 +1135,14 @@ async function locationSample({ reportTelemetry = false } = {}) {
     if (reportTelemetry) reportClientDiagnostic('geolocation', 'Unsupported', 'no_geolocation_api');
     throw new Error('Location is not available in this browser.');
   }
+  const geoEnv = { userAgent: navigator.userAgent || '', hasTouch: (navigator.maxTouchPoints || 0) > 1 };
   const started = performance.now();
   try {
     return await requestPosition({ enableHighAccuracy: true, maximumAge: 0, timeout: 12000 });
   } catch (error) {
+    const firstElapsed = performance.now() - started;
     if (error?.code === 2 || error?.code === 3) {
+      const fallbackStarted = performance.now();
       try {
         const sample = await requestPosition({ enableHighAccuracy: false, maximumAge: 0, timeout: 10000 });
         if (reportTelemetry) {
@@ -1101,16 +1150,17 @@ async function locationSample({ reportTelemetry = false } = {}) {
         }
         return sample;
       } catch (fallbackError) {
+        const fallbackElapsed = performance.now() - fallbackStarted;
         if (reportTelemetry) {
           reportClientDiagnostic('geolocation', `PositionError:${fallbackError?.code || error.code}`, 'network_fallback_failed', performance.now() - started);
         }
-        throw new Error(`${locationFailure(fallbackError)} No absence was created.`);
+        throw new Error(`${locationFailure(fallbackError, { ...geoEnv, elapsedMs: fallbackElapsed })} No absence was created.`);
       }
     }
     if (reportTelemetry) {
-      reportClientDiagnostic('geolocation', `PositionError:${error?.code || 0}`, 'failed', performance.now() - started);
+      reportClientDiagnostic('geolocation', `PositionError:${error?.code || 0}`, 'failed', firstElapsed);
     }
-    throw new Error(`${locationFailure(error)} No absence was created.`);
+    throw new Error(`${locationFailure(error, { ...geoEnv, elapsedMs: firstElapsed })} No absence was created.`);
   }
 }
 function attendanceLabel(result) {
@@ -2145,6 +2195,7 @@ async function showStudentSession(id, { preserveStatus = false } = {}) {
   const openUnverified = openWindows.filter(w => !doneStages.includes(w.stage));
   const openVerified = openWindows.filter(w => doneStages.includes(w.stage));
   const bothVerified = doneStages.includes('START') && doneStages.includes('END');
+  studentCanOpenCamera = canVerify && !bothVerified && openUnverified.length > 0;
   const camBtn = $('#camera');
   const banner = $('#student-verify-banner');
   $('#student-verify-context').textContent = session.course
@@ -2158,7 +2209,7 @@ async function showStudentSession(id, { preserveStatus = false } = {}) {
     banner.hidden = false;
   } else if (openUnverified.length) {
     camBtn.hidden = false;
-    camBtn.disabled = false;
+    camBtn.disabled = cameraStarting;
     camBtn.textContent = `Scan ${openUnverified[0].stage} QR`;
     banner.hidden = true;
   } else if (openVerified.length) {
@@ -2655,26 +2706,35 @@ async function boot() {
     api, el, field, action, pageControls, notice, noticeError, confirmAction, user: me, navigate, onCourseReady, onOverviewReady,
   });
   await renderRoute();
-  updatePolling();
+  updatePolling(false);
 }
 
 const sessionPoller = createPoller({
   poll: () => {
+    if (currentRoute.page === 'dashboard') {
+      return refreshStudentDashboardLive(routeGeneration);
+    }
     if (currentRoute.page === 'session' && selected) {
       return showStudentSession(selected, { preserveStatus: true }).catch(noticeError);
     }
     return refresh().catch(noticeError);
   },
-  canPoll: () => me?.role === 'student' && (Boolean(courseFilter) || (currentRoute.page === 'session' && Boolean(selected))) && !processing && !scanner && !refreshRequests && !document.hidden && navigator.onLine,
-  delay: () => sessions.some(session => session.windows.some(window => window.open)) ? 30000 : 60000,
+  canPoll: () => me?.role === 'student'
+    && (currentRoute.page === 'dashboard' || Boolean(courseFilter) || (currentRoute.page === 'session' && Boolean(selected)))
+    && !processing && !scanner && !cameraStarting && !refreshRequests && !document.hidden && navigator.onLine,
+  delay: () => {
+    if (currentRoute.page === 'dashboard') return 12000;
+    if (currentRoute.page === 'session') return 15000;
+    return sessions.some(session => session.windows.some(window => window.open)) ? 30000 : 60000;
+  },
 });
-function updatePolling() {
+function updatePolling(soon = true) {
   sessionPoller.stop();
-  if (me && !document.hidden && navigator.onLine) sessionPoller.start(true);
+  if (me && !document.hidden && navigator.onLine) sessionPoller.start(soon);
 }
-document.addEventListener('visibilitychange', updatePolling);
-window.addEventListener('online', updatePolling);
-window.addEventListener('offline', updatePolling);
+document.addEventListener('visibilitychange', () => updatePolling(true));
+window.addEventListener('online', () => updatePolling(true));
+window.addEventListener('offline', () => updatePolling(false));
 window.addEventListener('pagehide', () => sessionPoller.stop());
 
 await boot();
