@@ -48,6 +48,45 @@
   <section id="auth-panel" class="landing-forms">
     <div class="auth-stack">
       <div id="browser-compat-warning" class="notice error" role="alert" hidden></div>
+      {% if trial_signup %}
+      <article class="auth-block">
+        <span class="block-tag">New student</span>
+        <h2>Student registration</h2>
+        <p>Register with your name, Neptun code, and passkey.</p>
+        <form id="trial-register-form">
+          <label>Full name<input name="name" id="trial-name" required maxlength="120" autocomplete="name"></label>
+          <label>Neptun code<input name="reference" id="trial-reference" required maxlength="30" autocomplete="off"></label>
+          <label id="trial-programme-field" hidden>Programme &amp; level<select name="programme_id" id="trial-programme-select"></select></label>
+          <details><summary>Optional device label</summary><div class="details-body"><label>Device label<input name="label" id="trial-device-label" maxlength="80"></label></div></details>
+          <button>Register with passkey</button>
+        </form>
+        <div id="trial-passkey-retry" class="actions" hidden>
+          <button id="continue-trial-passkey" type="button">Continue passkey setup</button>
+        </div>
+        <details>
+          <summary>Register with an invitation code</summary>
+          <div class="details-body">
+            <form id="register-form">
+              <label>Enrolment invitation<input name="invitation" id="invitation" type="password" required autocomplete="off"></label>
+              <label>Device label (optional)<input name="label" id="device-label" maxlength="80"></label>
+              <button class="quiet">Register with invitation</button>
+            </form>
+            <div id="register-passkey-retry" class="actions" hidden>
+              <button id="continue-register-passkey" type="button">Continue passkey setup</button>
+            </div>
+          </div>
+        </details>
+      </article>
+      <article class="auth-block">
+        <span class="block-tag">Registered account</span>
+        <h2>Sign in with a passkey</h2>
+        <p>Use the credential registered to your university account.</p>
+        <button id="login">Sign in</button>
+        <div id="login-passkey-retry" class="actions" hidden>
+          <button id="continue-login-passkey" type="button">Continue sign-in</button>
+        </div>
+      </article>
+      {% else %}
       <article class="auth-block">
         <span class="block-tag">Registered account</span>
         <h2>Sign in with a passkey</h2>
@@ -70,6 +109,7 @@
           <button id="continue-register-passkey" type="button">Continue passkey setup</button>
         </div>
       </article>
+      {% endif %}
     </div>
   </section>
   </div>
@@ -236,7 +276,22 @@
         <button type="button" class="tab-btn" data-accounts-tab="directory">Account directory &amp; passkeys</button>
         <button type="button" class="tab-btn" data-accounts-tab="recovery">Recovery &amp; extra devices</button>
       </div>
-      <div id="accounts-tab-provision" class="grid two">
+      <div id="accounts-tab-provision">
+        {% if trial_signup %}
+        <article id="trial-qr-card" class="card">
+          <h2>Registration QR</h2>
+          <div class="qr-layout">
+            <img id="trial-qr-image" alt="Registration QR">
+            <div class="stack">
+              <p id="trial-qr-url" class="invitation"></p>
+              <div class="actions">
+                <button id="fullscreen-trial-qr" type="button">Fullscreen QR</button>
+              </div>
+            </div>
+          </div>
+        </article>
+        {% endif %}
+        <div class="grid two">
         <article class="card">
           <h2>Provision an account</h2>
           <form id="user-form">
@@ -266,6 +321,7 @@
           </form>
           <div id="bulk-invitation-result" class="invitation" hidden></div>
         </article>
+        </div>
       </div>
       <div id="accounts-tab-directory" hidden></div>
       <div id="accounts-tab-recovery" hidden>

@@ -136,6 +136,7 @@ function forceSignOut(message = 'Your session ended (signed in elsewhere, expire
   $('#identity').textContent = '';
   $('#intro-hero').hidden = false;
   $('#auth-panel').hidden = false;
+  loadTrialProgrammes();
   if (location.pathname !== '/' || location.search) {
     history.replaceState({}, '', '/');
   }
@@ -381,6 +382,92 @@ $('#continue-register-passkey')?.addEventListener('click', async () => {
   } catch (error) {
     if (error?.passkeyErrorName) reportClientDiagnostic('register', error.passkeyErrorName, 'fallback_failed', error.passkeyElapsedMs);
     if (error?.passkeyErrorName !== 'NotAllowedError' || performance.now() >= reg.expiresAtMs) clearPendingRegister();
+    noticeError(error);
+  } finally { btn.disabled = false; }
+});
+let pendingTrialReg = null;
+function clearPendingTrialReg() {
+  pendingTrialReg = null;
+  if ($('#trial-passkey-retry')) $('#trial-passkey-retry').hidden = true;
+}
+async function loadTrialProgrammes() {
+  const wrap = $('#trial-programme-field');
+  const select = $('#trial-programme-select');
+  if (!wrap || !select) return;
+  try {
+    const res = await api('/trial/programmes');
+    const progs = res.programmes || [];
+    select.replaceChildren();
+    if (!progs.length) {
+      wrap.hidden = true;
+      select.required = false;
+      return;
+    }
+    const blank = el('option', 'Choose your programme & level…');
+    blank.value = '';
+    select.append(blank);
+    for (const p of progs) {
+      const opt = el('option', `${p.level} · ${p.code} — ${p.name}`);
+      opt.value = p.id;
+      select.append(opt);
+    }
+    select.required = true;
+    wrap.hidden = false;
+  } catch {
+    wrap.hidden = true;
+    select.required = false;
+  }
+}
+
+bind('#trial-register-form', async form => {
+  clearPendingTrialReg();
+  const values = formData(form);
+  const req = { name: values.name, reference: values.reference };
+  if (values.programme_id) req.programme_id = values.programme_id;
+  const { challenge_id, options } = await api('/auth/trial-register/options', req);
+  const expiresAtMs = performance.now() + 55000;
+  notice('Complete the device passkey setup now (under 60 seconds); keep this tab open.', false, true);
+  try {
+    const credential = await deviceVerify(options, true);
+    await api('/auth/register/complete', { challenge_id, credential, label: values.label || '' });
+    form.reset();
+    notice('Registered and signed in securely.');
+    await boot();
+  } catch (error) {
+    if (error?.passkeyErrorName === 'NotAllowedError' && performance.now() < expiresAtMs && $('#trial-passkey-retry')) {
+      pendingTrialReg = { challenge_id, options, label: values.label || '', expiresAtMs, form };
+      $('#trial-passkey-retry').hidden = false;
+      reportClientDiagnostic('trial_register', 'NotAllowedError', 'fallback_shown', error.passkeyElapsedMs);
+      notice('Your browser needs a direct tap to open passkey setup. Select "Continue passkey setup" now.', true, true);
+      return;
+    }
+    if (error?.passkeyErrorName) reportClientDiagnostic('trial_register', error.passkeyErrorName, 'failed', error.passkeyElapsedMs);
+    throw error;
+  }
+});
+$('#continue-trial-passkey')?.addEventListener('click', async () => {
+  if (!pendingTrialReg) return;
+  const reg = pendingTrialReg;
+  if (performance.now() >= reg.expiresAtMs) {
+    clearPendingTrialReg();
+    reportClientDiagnostic('trial_register', 'ChallengeExpired', 'fallback_expired');
+    notice('The 60-second registration challenge expired. Tap "Register with passkey" again.', true);
+    return;
+  }
+  const btn = $('#continue-trial-passkey');
+  btn.disabled = true;
+  try {
+    // Synchronous WebAuthn call inside click handler preserves Safari/WebKit transient user activation.
+    const credential = await deviceVerify(reg.options, true);
+    clearPendingTrialReg();
+    await api('/auth/register/complete', { challenge_id: reg.challenge_id, credential, label: reg.label });
+    reportClientDiagnostic('trial_register', 'Recovered', 'fallback_succeeded');
+    reg.form.reset();
+    notice('Registered and signed in securely.');
+    await boot();
+  } catch (error) {
+    if (error?.passkeyErrorName) reportClientDiagnostic('trial_register', error.passkeyErrorName, 'fallback_failed', error.passkeyElapsedMs);
+    if (error?.passkeyErrorName !== 'NotAllowedError' || performance.now() >= reg.expiresAtMs) clearPendingTrialReg();
     noticeError(error);
   } finally { btn.disabled = false; }
 });
@@ -1853,6 +1940,11 @@ async function loadAccountsPage(tab = 'provision') {
     populateProgrammeSelect($('#user-programme-select'), progs, { blankLabel: 'Unassigned' });
     populateProgrammeSelect($('#bulk-user-programme-select'), progs, { blankLabel: 'Unassigned (or per-row CSV)' });
     syncUserRoleProgrammeVisibility();
+    if ($('#trial-qr-card')) {
+      const qr = await api('/trial/landing-qr');
+      $('#trial-qr-image').src = `data:image/svg+xml;base64,${btoa(qr.svg)}`;
+      $('#trial-qr-url').textContent = qr.url;
+    }
   } else if (activeTab === 'directory') {
     setupStudentManagement();
     await refreshDirectoryFilterOptions();
@@ -1861,6 +1953,18 @@ async function loadAccountsPage(tab = 'provision') {
     await loadAccountChoice('#recovery-user', 'all');
   }
 }
+
+$('#fullscreen-trial-qr')?.addEventListener('click', async () => {
+  const card = $('#trial-qr-card');
+  if (document.fullscreenElement === card) {
+    await document.exitFullscreen?.();
+  } else if (card.requestFullscreen) {
+    try { await card.requestFullscreen(); }
+    catch { card.classList.toggle('projector-mode'); }
+  } else {
+    card.classList.toggle('projector-mode');
+  }
+});
 
 function showInvitation(result, targetSelector = '#invitation-result') {
   const box = $(targetSelector);
@@ -2971,6 +3075,7 @@ async function boot() {
   try { me = await api('/me'); }
   catch (error) {
     if (error.status !== 401) noticeError(error);
+    loadTrialProgrammes();
     return;
   }
   $('#identity').textContent = `${me.name} · ${me.role}`;
