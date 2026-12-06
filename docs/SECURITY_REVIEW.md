@@ -55,5 +55,3 @@ Course withdrawal preserves earlier session enrolments and history. It is not ac
 ## Before institutional use
 
 Establish identity and recovery procedures, accessible alternatives, a review policy, retention periods and a backup/restore process. Review rate limits for a campus network where many students may share one public IP. Confirm behaviour on supported phones and browsers and measure the expected class-start and class-end traffic.
-
-The planned 50,000-student workload has not been validated. A working small deployment does not establish capacity, failover behaviour or institutional readiness.
