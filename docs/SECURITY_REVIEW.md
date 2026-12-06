@@ -18,15 +18,13 @@ QR tokens are unpredictable, expire within five seconds and belong to a specific
 
 An accepted scan receives a separate completion deadline of less than 60 seconds. Normal QR expiry or window closure does not invalidate that accepted attempt. Successful completion consumes its authentication challenge and records the checkpoint atomically. Duplicate retries return the saved result.
 
-Short validity reduces reuse of old screenshots. It cannot prevent someone from relaying a live token quickly enough to another student.
+Short validity reduces the risk of QR relaying but it may not prevent someone from relaying a live token quickly enough to another student.
 
 ## Location
 
 The server evaluates each sample against the boundary version recorded when the scan was accepted. It checks coordinate validity, reported accuracy and whether the uncertainty area fits within the boundary. Missing or uncertain location remains retryable or subject to review; it does not automatically mark the student absent.
 
-Browser coordinates and accuracy are client-reported data. A compromised or cooperating client can fabricate them. Being inside campus also does not establish presence in a particular classroom. A remote student who receives a live QR code, uses their own passkey and fabricates location may satisfy all baseline checks.
-
-The application does not collect Wi-Fi access-point lists, cell-tower identifiers or continuous location history.
+Browser coordinates and accuracy are client-reported data. A compromised or cooperating client may fabricate them. Being inside campus also does not establish presence in a particular classroom. A remote student who receives a live QR code, uses their own passkey and fabricates location may satisfy all baseline checks.
 
 ## Data handling
 
