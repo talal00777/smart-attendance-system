@@ -7,6 +7,7 @@ import { createAcademicWorkspace } from './courses.js';
 const $ = (selector) => document.querySelector(selector);
 let academic = null, courseContext = null, courseFilter = null;
 let me = null, sessions = [], scanner = null, processing = false, selected = null;
+let currentSessionMeta = null, currentSessionSummary = null;
 let activeBoundary = null, activeZones = [];
 let qrTimer = null, qrGeneration = 0, lastAttempt = null, pendingAttempt = null, lastSubmission = null, lastServerTime = 0;
 let qrExpiryTimer = null, qrRequest = null, qrCountdownTimer = null, qrLiveTimer = null;
@@ -120,6 +121,8 @@ function forceSignOut(message = 'Your session ended (signed in elsewhere, expire
   academic = null;
   sessions = [];
   selected = null;
+  currentSessionMeta = null;
+  currentSessionSummary = null;
   courseContext = null;
   courseFilter = null;
   cachedExportSections = {};
@@ -918,6 +921,8 @@ async function renderRoute() {
 
   hideAllViews();
   selected = null;
+  currentSessionMeta = null;
+  currentSessionSummary = null;
   courseContext = null;
   courseFilter = null;
 
@@ -2545,9 +2550,63 @@ $('#refresh').addEventListener('click', () => {
 
 let rosterFilter = 'all';
 
+function renderSessionRosterAlert(id, summary) {
+  const slot = $('#session-roster-alert');
+  if (!slot) return;
+  if (!currentSessionMeta || currentSessionMeta.id !== id || !currentSessionMeta.editable || !summary) {
+    slot.replaceChildren();
+    slot.dataset.alertKey = '';
+    slot.hidden = true;
+    return;
+  }
+  const enrolled = Number(summary.enrolled || 0);
+  const missing = Number(summary.missing_course_students || 0);
+  const alertKey = `${id}:${enrolled}:${missing}:${currentSessionMeta.offering_id || ''}`;
+  if (slot.dataset.alertKey === alertKey) return;
+  slot.dataset.alertKey = alertKey;
+  slot.replaceChildren();
+  if (missing > 0) {
+    const noun = missing === 1 ? 'student' : 'students';
+    const verb = missing === 1 ? 'is' : 'are';
+    const text = enrolled === 0
+      ? `0 students are enrolled in this class session, while ${missing} active ${noun} in the course roster ${verb} not in this session yet.`
+      : `${missing} active ${noun} in the course roster ${verb} not in this class session yet (${enrolled} currently enrolled).`;
+    const banner = el('div', undefined, 'verify-banner roster-alert');
+    banner.setAttribute('role', 'status');
+    banner.append(
+      el('span', text),
+      action('Sync course roster into this session', async () => {
+        const res = await api(`/sessions/${id}/sync-roster`, {});
+        notice(res.added
+          ? `Added ${res.added} ${res.added === 1 ? 'student' : 'students'} from the course roster into this session.`
+          : 'Course roster is already synced with this session.');
+        await loadRoster(id);
+      }),
+    );
+    slot.append(banner);
+    slot.hidden = false;
+    return;
+  }
+  if (enrolled === 0 && currentSessionMeta.offering_id) {
+    const banner = el('div', undefined, 'verify-banner waiting roster-alert');
+    banner.setAttribute('role', 'status');
+    const link = el('a', 'Open course roster', 'button-link quiet');
+    link.href = `/courses/${encodeURIComponent(currentSessionMeta.offering_id)}?tab=roster`;
+    banner.append(
+      el('span', '0 students are enrolled in this class session. Enrol students in the course roster, then sync this session.'),
+      link,
+    );
+    slot.append(banner);
+    slot.hidden = false;
+    return;
+  }
+  slot.hidden = true;
+}
+
 async function showSession(id) {
   if (selected !== id) rosterFilter = 'all';
   selected = id;
+  currentSessionSummary = null;
   const res = await api(`/sessions/${encodeURIComponent(id)}`);
   if (Number.isFinite(res.server_time)) lastServerTime = res.server_time;
   const session = res.sessions?.[0];
@@ -2570,6 +2629,8 @@ async function showSession(id) {
   const controls = $('#detail-controls');
   controls.replaceChildren();
   const archived = session.archived_at != null;
+  const editable = !(archived || session.course_archived || session.cancelled);
+  currentSessionMeta = { id, offering_id: session.offering_id || null, editable };
   const topActions = el('div', undefined, 'actions');
   topActions.append(action(archived ? 'Restore session' : 'Archive session', async () => {
     if (!await confirmAction(archived
@@ -2588,7 +2649,7 @@ async function showSession(id) {
   if (me.role === 'admin' && !session.offering_id) {
     await academic?.attachControls(controls, id);
   }
-  if (archived || session.course_archived || session.cancelled) {
+  if (!editable) {
     controls.append(el('p', session.cancelled
       ? 'This class session has been cancelled. Existing evidence remains available for review.'
       : 'Archived session, course or semester: history and authorised review remain available. Restore the archived records to open checkpoints or enrol students.'));
@@ -2596,6 +2657,11 @@ async function showSession(id) {
     reveal('#session-detail');
     return;
   }
+
+  const rosterAlertSlot = el('div');
+  rosterAlertSlot.id = 'session-roster-alert';
+  rosterAlertSlot.hidden = true;
+  controls.append(rosterAlertSlot);
 
   const cpGrid = el('div', undefined, 'grid two');
   for (const stage of ['START', 'END']) {
@@ -2613,6 +2679,31 @@ async function showSession(id) {
     durLabel.append(durWrap);
     const actionsRow = el('div', undefined, 'form-row');
     actionsRow.append(durLabel, action(`Open ${stage}`, async () => {
+      let liveSummary = currentSessionSummary;
+      try {
+        const check = await api(`/sessions/${id}/attendance?limit=1&offset=0`);
+        if (check?.summary) {
+          liveSummary = check.summary;
+          currentSessionSummary = check.summary;
+          renderSessionRosterAlert(id, check.summary);
+        }
+      } catch { /* Proceed with cached summary if pre-open check fails transiently. */ }
+      const enrolled = Number(liveSummary?.enrolled ?? 0);
+      const missing = Number(liveSummary?.missing_course_students ?? 0);
+      if (missing > 0) {
+        const noun = missing === 1 ? 'student' : 'students';
+        const verb = missing === 1 ? 'is' : 'are';
+        const prompt = enrolled === 0
+          ? `0 students are enrolled in this class session, while ${missing} active ${noun} in the course roster ${verb} not in this session yet. Sync the course roster into this session and open ${stage}?`
+          : `${missing} active ${noun} in the course roster ${verb} not in this class session yet (${enrolled} currently enrolled). Sync the course roster into this session and open ${stage}?`;
+        if (!await confirmAction(prompt)) return;
+        const synced = await api(`/sessions/${id}/sync-roster`, {});
+        if (synced.added) {
+          notice(`Added ${synced.added} ${synced.added === 1 ? 'student' : 'students'} from the course roster into this session.`);
+        }
+      } else if (enrolled === 0) {
+        if (!await confirmAction(`This class session currently has 0 enrolled students. Open ${stage} anyway?`)) return;
+      }
       await api(`/sessions/${id}/windows`, { stage, duration_seconds: Number(duration.value) * 60 });
       notice(`${stage} checkpoint opened.`);
       await showSession(id);
@@ -2650,7 +2741,19 @@ async function showSession(id) {
     notice('Student enrolled.');
     await showSession(id);
   }));
-  controls.append(enrol);
+  if (session.offering_id) {
+    const manualEnrolDetails = el('details');
+    manualEnrolDetails.append(el('summary', 'Add an individual course student'));
+    const manualBody = el('div', undefined, 'details-body stack');
+    manualBody.append(
+      el('p', 'Active course-roster students are added automatically when a session is created.', 'session-meta'),
+      enrol,
+    );
+    manualEnrolDetails.append(manualBody);
+    controls.append(manualEnrolDetails);
+  } else {
+    controls.append(enrol);
+  }
 
   const editDetails = el('details');
   editDetails.append(el('summary', 'Edit or cancel session'));
@@ -2689,10 +2792,17 @@ async function showSession(id) {
 
 async function loadRoster(id, offset = 0) {
   const { attendance, page, summary } = await api(`/sessions/${id}/attendance?limit=100&offset=${offset}`);
+  if (selected === id && summary) {
+    currentSessionSummary = summary;
+    renderSessionRosterAlert(id, summary);
+  }
   const container = $('#roster');
   container.replaceChildren(el('h3', 'Attendance & review'));
   if (summary) {
-    container.append(el('p', `Enrolled: ${summary.enrolled} · START verified: ${summary.start_verified} · END verified: ${summary.end_verified}`, 'session-meta'));
+    const missingPart = summary.missing_course_students > 0
+      ? ` · Missing from course roster: ${summary.missing_course_students}`
+      : '';
+    container.append(el('p', `Enrolled: ${summary.enrolled} · START verified: ${summary.start_verified} · END verified: ${summary.end_verified}${missingPart}`, 'session-meta'));
   }
 
   const isPending = r => r.state === 'PENDING_REVIEW' || Boolean(r.review_reason);
@@ -2845,6 +2955,10 @@ async function showQR(windowId, stage, sessionId = selected) {
     try {
       const { summary } = await api(`/sessions/${sessionId}/attendance?limit=1&offset=0`);
       if (generation !== qrGeneration || !summary) return;
+      if (selected === sessionId) {
+        currentSessionSummary = summary;
+        renderSessionRosterAlert(sessionId, summary);
+      }
       const verified = stage === 'START' ? summary.start_verified : summary.end_verified;
       $('#qr-live-count').textContent = `${stage} verified: ${verified} / ${summary.enrolled} enrolled`;
     } catch { /* Non-fatal live counter poll */ }
