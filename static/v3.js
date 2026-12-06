@@ -136,6 +136,7 @@ function forceSignOut(message = 'Your session ended (signed in elsewhere, expire
   $('#identity').textContent = '';
   $('#intro-hero').hidden = false;
   $('#auth-panel').hidden = false;
+  loadTrialProgrammes();
   if (location.pathname !== '/' || location.search) {
     history.replaceState({}, '', '/');
   }
@@ -3069,12 +3070,12 @@ window.addEventListener('unhandledrejection', event => {
 });
 async function boot() {
   updateBrowserCompatWarning();
-  loadTrialProgrammes();
   cachedExportSections = {};
   exportPreviewSequence++;
   try { me = await api('/me'); }
   catch (error) {
     if (error.status !== 401) noticeError(error);
+    loadTrialProgrammes();
     return;
   }
   $('#identity').textContent = `${me.name} · ${me.role}`;
