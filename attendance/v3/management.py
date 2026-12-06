@@ -15,6 +15,7 @@ from .audit_events import (
     SESSION_CANCELLED,
     SESSION_CREATED,
     SESSION_RESTORED,
+    SESSION_ROSTER_SYNCED,
     SESSION_UPDATED,
     STUDENT_DEACTIVATED,
     STUDENT_ENROLLED,
@@ -569,6 +570,31 @@ def enrol(session_id):
     return jsonify({'ok': True})
 
 
+@management.post('/sessions/<session_id>/sync-roster')
+@require_user('professor', 'admin')
+def sync_session_roster(session_id):
+    with transaction() as db:
+        session = session_access(session_id, manage=True)
+        if not session['offering_id']:
+            raise ApiError('This session is not linked to a course offering.', 409, 'NOT_COURSE_SESSION')
+        session_course_open(session)
+        if session['cancelled'] or session['archived_at'] is not None:
+            raise ApiError('Session is cancelled or archived. Restore an archived session first.', 409, 'SESSION_UNAVAILABLE')
+        stamp = now()
+        cur = db.execute('''INSERT INTO enrolments(session_id,user_id)
+            SELECT ?,ce.user_id FROM course_enrolments ce
+            JOIN users u ON u.id=ce.user_id
+            WHERE ce.offering_id=? AND ce.active=1 AND u.active=1
+              AND NOT EXISTS(SELECT 1 FROM enrolments e WHERE e.session_id=? AND e.user_id=ce.user_id)
+            ON CONFLICT(session_id,user_id) DO NOTHING''',
+            (session_id, session['offering_id'], session_id))
+        added = max(0, cur.rowcount or 0)
+        enrolled_total = db.execute('SELECT count(*) FROM enrolments WHERE session_id=?', (session_id,)).fetchone()[0]
+        audit(db, g.user['id'], SESSION_ROSTER_SYNCED, session_id,
+              {'offering_id': session['offering_id'], 'added': added, 'enrolled': enrolled_total}, stamp=stamp)
+    return jsonify({'ok': True, 'added': added, 'enrolled': enrolled_total, 'missing_course_students': 0})
+
+
 @management.post('/sessions/<session_id>/windows')
 @require_user('professor', 'admin')
 def open_window(session_id):
@@ -651,7 +677,7 @@ def roster(session_id):
     limit, offset, query, pattern = page_request(100)
     changed = []
     with read_snapshot() as db:
-        session_access(session_id, manage=True)
+        session = session_access(session_id, manage=True)
         stamp = now()
         students = db.execute('''SELECT u.id,u.reference,u.name,p.code AS programme_code,p.level AS programme_level,
             r.reason AS review_reason FROM users u JOIN enrolments e ON e.user_id=u.id
@@ -679,6 +705,13 @@ def roster(session_id):
             SELECT user_id FROM checkpoints WHERE session_id=? AND stage='END'
             UNION SELECT user_id FROM in_person_verifications WHERE session_id=? AND stage='END') AS en''',
             (session_id, session_id)).fetchone()[0]
+        missing_course_students = 0
+        if session['offering_id']:
+            missing_course_students = db.execute('''SELECT count(*) FROM course_enrolments ce
+                JOIN users u ON u.id=ce.user_id
+                WHERE ce.offering_id=? AND ce.active=1 AND u.active=1
+                  AND NOT EXISTS(SELECT 1 FROM enrolments e WHERE e.session_id=? AND e.user_id=ce.user_id)''',
+                (session['offering_id'], session_id)).fetchone()[0]
     if changed:
         with transaction(extra_users=[row['id'] for row in changed]) as db:
             session_access(session_id, manage=True)
@@ -686,7 +719,8 @@ def roster(session_id):
             for row in changed:
                 row.update(derive(db, row['id'], session_id, stamp=write_stamp))
     return jsonify({'attendance': rows, 'page': page,
-                    'summary': {'enrolled': enrolled_total, 'start_verified': start_verified, 'end_verified': end_verified}})
+                    'summary': {'enrolled': enrolled_total, 'start_verified': start_verified,
+                                'end_verified': end_verified, 'missing_course_students': missing_course_students}})
 
 
 @management.post('/sessions/<session_id>/review-request')

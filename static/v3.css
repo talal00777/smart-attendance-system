@@ -1212,6 +1212,18 @@ textarea {
   color: var(--ink-muted);
 }
 
+.roster-alert {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 18px;
+}
+
+.roster-alert > span {
+  flex: 1 1 280px;
+}
+
 /* Interactive Course Overview KPIs, filter chips & SVG chart */
 .overview-kpis {
   display: grid;
