@@ -248,17 +248,45 @@ function reportClientDiagnostic(phase, code, detail = '', elapsedMs = undefined)
     }).catch(() => {});
   } catch { /* Never let diagnostic reporting affect user flows. */ }
 }
-async function deviceVerify(options, registration = false) {
+function isMobileBrowser() {
+  return /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
+}
+function formatDurationLabel(seconds) {
+  const secs = Math.max(1, Math.round(Number(seconds) || 0));
+  if (secs >= 86400 && secs % 86400 === 0) {
+    const days = secs / 86400;
+    return `${days} ${days === 1 ? 'day' : 'days'}`;
+  }
+  if (secs >= 3600 && secs % 3600 === 0) {
+    const hours = secs / 3600;
+    return `${hours} ${hours === 1 ? 'hour' : 'hours'}`;
+  }
+  if (secs >= 60 && secs % 60 === 0) {
+    const mins = secs / 60;
+    return `${mins} ${mins === 1 ? 'minute' : 'minutes'}`;
+  }
+  return `${secs} ${secs === 1 ? 'second' : 'seconds'}`;
+}
+async function deviceVerify(options, registration = false, { preferHybridDesktop = false } = {}) {
   if (!window.PublicKeyCredential || !navigator.credentials) throw new Error('This browser needs a secure origin and passkey support.');
   const started = performance.now();
+  const pk = publicKey(options);
+  if (preferHybridDesktop && !isMobileBrowser() && !pk.hints) {
+    // Non-binding WebAuthn Level 3 UI hint: surfaces phone QR + Bluetooth directly on desktop while allowing local passkeys.
+    pk.hints = ['hybrid', 'client-device'];
+  }
   let credential;
   try {
     credential = registration
-      ? await navigator.credentials.create({ publicKey: publicKey(options) })
-      : await navigator.credentials.get({ publicKey: publicKey(options) });
+      ? await navigator.credentials.create({ publicKey: pk })
+      : await navigator.credentials.get({ publicKey: pk });
   } catch (error) {
     const elapsed = performance.now() - started;
-    const wrapped = new Error(passkeyFailure(error, registration, elapsed, options.timeout || 60000));
+    const baseMsg = passkeyFailure(error, registration, elapsed, options.timeout || 60000);
+    const btHint = (preferHybridDesktop && !isMobileBrowser() && error?.name === 'NotAllowedError')
+      ? ' If scanning a passkey QR code from a phone, verify Bluetooth is enabled on both devices.'
+      : '';
+    const wrapped = new Error(baseMsg + btHint);
     wrapped.passkeyErrorName = error?.name || '';
     wrapped.passkeyElapsedMs = Math.round(elapsed);
     throw wrapped;
@@ -292,15 +320,16 @@ $('#login').addEventListener('click', async () => {
   $('#login').disabled = true;
   try {
     const { challenge_id, options } = await api('/auth/login/options', {});
-    const expiresAtMs = performance.now() + 55000;
+    const timeoutMs = Number(options.timeout) || 60000;
+    const expiresAtMs = performance.now() + Math.max(5000, timeoutMs - 5000);
     try {
-      const credential = await deviceVerify(options);
+      const credential = await deviceVerify(options, false, { preferHybridDesktop: true });
       await api('/auth/login/complete', { challenge_id, credential });
       notice('Signed in securely.');
       await boot();
     } catch (error) {
       if (error?.passkeyErrorName === 'NotAllowedError' && performance.now() < expiresAtMs && $('#login-passkey-retry')) {
-        pendingLogin = { challenge_id, options, expiresAtMs };
+        pendingLogin = { challenge_id, options, expiresAtMs, timeoutMs };
         $('#login-passkey-retry').hidden = false;
         reportClientDiagnostic('login', 'NotAllowedError', 'fallback_shown', error.passkeyElapsedMs);
         notice(`${error.message} If your browser needs a direct tap, select "Continue sign-in" below.`, true, true);
@@ -318,13 +347,13 @@ $('#continue-login-passkey')?.addEventListener('click', async () => {
   if (performance.now() >= flow.expiresAtMs) {
     clearPendingLogin();
     reportClientDiagnostic('login', 'ChallengeExpired', 'fallback_expired');
-    notice('The 60-second sign-in challenge expired. Tap "Sign in" again.', true);
+    notice(`The ${formatDurationLabel((flow.timeoutMs || 60000) / 1000)} sign-in challenge expired. Tap "Sign in" again.`, true);
     return;
   }
   const btn = $('#continue-login-passkey');
   btn.disabled = true;
   try {
-    const credential = await deviceVerify(flow.options);
+    const credential = await deviceVerify(flow.options, false, { preferHybridDesktop: true });
     clearPendingLogin();
     await api('/auth/login/complete', { challenge_id: flow.challenge_id, credential });
     reportClientDiagnostic('login', 'Recovered', 'fallback_succeeded');
@@ -340,17 +369,19 @@ bind('#register-form', async form => {
   clearPendingRegister();
   const values = formData(form);
   const { challenge_id, options } = await api('/auth/register/options', { invitation: values.invitation });
-  const expiresAtMs = performance.now() + 55000;
-  notice('Complete the device passkey setup now. Registration currently has a 60-second limit; keep this tab open.', false, true);
+  const timeoutMs = Number(options.timeout) || 60000;
+  const expiresAtMs = performance.now() + Math.max(5000, timeoutMs - 5000);
+  const limitLabel = formatDurationLabel(timeoutMs / 1000);
+  notice(`Complete the device passkey setup now (${limitLabel} limit). Keep this tab open and Bluetooth enabled if scanning a QR code with your phone.`, false, true);
   try {
-    const credential = await deviceVerify(options, true);
+    const credential = await deviceVerify(options, true, { preferHybridDesktop: true });
     await api('/auth/register/complete', { challenge_id, credential, label: values.label || '' });
     form.reset();
     notice('Passkey registered. Your device verification stays on your device.');
     await boot();
   } catch (error) {
     if (error?.passkeyErrorName === 'NotAllowedError' && performance.now() < expiresAtMs && $('#register-passkey-retry')) {
-      pendingRegister = { challenge_id, options, label: values.label || '', expiresAtMs, form };
+      pendingRegister = { challenge_id, options, label: values.label || '', expiresAtMs, timeoutMs, form };
       $('#register-passkey-retry').hidden = false;
       reportClientDiagnostic('register', 'NotAllowedError', 'fallback_shown', error.passkeyElapsedMs);
       notice(`${error.message} If your browser needs a direct tap, select "Continue passkey setup" below.`, true, true);
@@ -366,13 +397,13 @@ $('#continue-register-passkey')?.addEventListener('click', async () => {
   if (performance.now() >= reg.expiresAtMs) {
     clearPendingRegister();
     reportClientDiagnostic('register', 'ChallengeExpired', 'fallback_expired');
-    notice('The 60-second registration challenge expired. Submit your invitation code again.', true);
+    notice(`The ${formatDurationLabel((reg.timeoutMs || 60000) / 1000)} registration challenge expired. Submit your invitation code again.`, true);
     return;
   }
   const btn = $('#continue-register-passkey');
   btn.disabled = true;
   try {
-    const credential = await deviceVerify(reg.options, true);
+    const credential = await deviceVerify(reg.options, true, { preferHybridDesktop: true });
     clearPendingRegister();
     await api('/auth/register/complete', { challenge_id: reg.challenge_id, credential, label: reg.label });
     reportClientDiagnostic('register', 'Recovered', 'fallback_succeeded');
@@ -1969,8 +2000,8 @@ $('#fullscreen-trial-qr')?.addEventListener('click', async () => {
 function showInvitation(result, targetSelector = '#invitation-result') {
   const box = $(targetSelector);
   box.hidden = false;
-  const mins = Math.round((result.expires_in || 900) / 60);
-  box.textContent = `Single-use invitation (${mins} minutes): ${result.invitation}. Deliver directly after identity checking.`;
+  const lifetime = formatDurationLabel(result.expires_in || 900);
+  box.textContent = `Single-use invitation (${lifetime}): ${result.invitation}. Deliver directly after identity checking.`;
   reveal(targetSelector);
 }
 bind('#user-form', async form => {
@@ -2005,6 +2036,7 @@ bind('#recovery-form', async form => {
     ? 'Issue an additional-device invitation? Existing passkeys remain active.'
     : 'Revoke existing passkeys and sessions for this account?')) return;
   data.identity_checked = form.elements.identity_checked.checked;
+  if (data.ttl_seconds) data.ttl_seconds = Number(data.ttl_seconds);
   const endpoint = isAddDevice ? `/users/${data.user_id}/invite-device` : `/users/${data.user_id}/recover`;
   showInvitation(await api(endpoint, data), '#recovery-invitation-result');
   notice(isAddDevice ? 'Additional-device invitation issued.' : 'Recovery invitation issued after identity recheck.');

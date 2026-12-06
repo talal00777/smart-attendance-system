@@ -108,6 +108,7 @@ def create_app(test_config=None):
         ORIGIN=os.environ.get('ATTENDANCE_ORIGIN', 'http://localhost:5000'),
         LOGIN_TTL=8*3600,
         INVITATION_TTL_SECONDS=int(os.environ.get('ATTENDANCE_INVITATION_TTL', '900')),
+        AUTH_CEREMONY_TTL_SECONDS=int(os.environ.get('ATTENDANCE_AUTH_CEREMONY_TTL', '180')),
         AUTH_RATE_LIMIT=int(os.environ.get('ATTENDANCE_AUTH_RATE_LIMIT', '120')),
         ACCOUNT_AUTH_RATE_LIMIT=int(os.environ.get('ATTENDANCE_ACCOUNT_AUTH_RATE_LIMIT', '30')),
         REDEEM_RATE_LIMIT=int(os.environ.get('ATTENDANCE_REDEEM_RATE_LIMIT', '30')),
@@ -156,8 +157,10 @@ def create_app(test_config=None):
             raise ValueError(f'{key} must be a positive integer.')
     app.extensions['export_semaphore'] = threading.BoundedSemaphore(app.config['EXPORT_MAX_CONCURRENT'])
     app.extensions['_export_semaphore_limit'] = app.config['EXPORT_MAX_CONCURRENT']
-    if not 60 <= app.config['INVITATION_TTL_SECONDS'] <= 259200:
-        raise ValueError('INVITATION_TTL_SECONDS must be between 60 and 259200.')
+    if not 60 <= app.config['INVITATION_TTL_SECONDS'] <= 604800:
+        raise ValueError('INVITATION_TTL_SECONDS must be between 60 and 604800.')
+    if not 60 <= app.config['AUTH_CEREMONY_TTL_SECONDS'] <= 300:
+        raise ValueError('AUTH_CEREMONY_TTL_SECONDS must be between 60 and 300.')
     if app.config['AUTO_PRUNE_INTERVAL'] < 0:
         raise ValueError('AUTO_PRUNE_INTERVAL must be non-negative.')
     app.config['TRUSTED_PROXY_NETWORKS'] = parse_trusted_proxies(app.config.get('TRUSTED_PROXY_IPS', ''))
@@ -398,12 +401,25 @@ def create_app(test_config=None):
     return app
 
 
+def _format_ttl(seconds):
+    seconds = int(seconds)
+    if seconds >= 86400 and seconds % 86400 == 0:
+        days = seconds // 86400
+        return f'{days} {"day" if days == 1 else "days"}'
+    if seconds >= 3600 and seconds % 3600 == 0:
+        hours = seconds // 3600
+        return f'{hours} {"hour" if hours == 1 else "hours"}'
+    mins = max(1, round(seconds / 60))
+    return f'{mins} {"minute" if mins == 1 else "minutes"}'
+
+
 def main():
     parser = argparse.ArgumentParser(description='Smart Attendance v3 application and management CLI')
     parser.add_argument('command', choices=('init-db', 'migrate-db', 'create-user', 'recover-user', 'demo', 'run', 'prune-ephemeral', 'apply-retention'))
     parser.add_argument('--reference')
     parser.add_argument('--name')
     parser.add_argument('--role', choices=('student', 'professor', 'admin'))
+    parser.add_argument('--ttl', type=int)
     parser.add_argument('--identity-checked', action='store_true')
     parser.add_argument('--reason')
     parser.add_argument('--execute', action='store_true')
@@ -413,6 +429,7 @@ def main():
     args = parser.parse_args()
     app = create_app()
     with app.app_context():
+        effective_ttl = args.ttl if args.ttl is not None else app.config['INVITATION_TTL_SECONDS']
         if args.command == 'init-db':
             initialize()
             print('v3 database initialised non-destructively; legacy database untouched.')
@@ -426,8 +443,8 @@ def main():
             if not all((args.reference, args.name, args.role)):
                 parser.error('create-user requires --reference, --name and --role')
             with transaction() as db:
-                identifier, invitation = create_user(db, args.reference, args.name, args.role)
-            print(f'User: {identifier}\nSingle-use enrolment invitation (15 minutes): {invitation}')
+                identifier, invitation = create_user(db, args.reference, args.name, args.role, ttl=args.ttl)
+            print(f'User: {identifier}\nSingle-use enrolment invitation ({_format_ttl(effective_ttl)}): {invitation}')
         elif args.command == 'recover-user':
             if not args.reference or not args.identity_checked or not args.reason:
                 parser.error('recover-user requires --reference, --identity-checked and --reason')
@@ -442,9 +459,9 @@ def main():
                            (stamp, stamp, user['id']))
                 db.execute('UPDATE auth_challenges SET used=1 WHERE user_id=?', (user['id'],))
                 db.execute("UPDATE attempts SET status='CANCELLED',outcome='VERIFICATION_FAILED',review_required=1 WHERE user_id=? AND status='OPEN'", (user['id'],))
-                invitation = invite_user(db, user['id'], purpose='recovery', stamp=stamp)
+                invitation = invite_user(db, user['id'], ttl=args.ttl, purpose='recovery', stamp=stamp)
                 audit(db, None, OPERATOR_CREDENTIAL_RECOVERY, user['id'], {'reason': args.reason[:300]}, stamp=stamp)
-            print(f'Replacement single-use invitation (15 minutes): {invitation}')
+            print(f'Replacement single-use invitation ({_format_ttl(effective_ttl)}): {invitation}')
         elif args.command == 'demo':
             if app.config['ENVIRONMENT'] == 'production':
                 parser.error('Demo provisioning is disabled in production mode. Provision authorised users individually.')
