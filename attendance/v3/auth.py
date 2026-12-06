@@ -27,8 +27,8 @@ def invite_user(db, user_id, actor_id=None, ttl=None, purpose='initial', stamp=N
         raise ApiError('Invalid invitation purpose.')
     if ttl is None:
         ttl = int(current_app.config.get('INVITATION_TTL_SECONDS', 900))
-    if not isinstance(ttl, (int, float)) or isinstance(ttl, bool) or not 60 <= ttl <= 259200:
-        raise ApiError('Invitation lifetime must be between 60 and 259200 seconds.')
+    if not isinstance(ttl, (int, float)) or isinstance(ttl, bool) or not 60 <= ttl <= 604800:
+        raise ApiError('Invitation lifetime must be between 60 and 604800 seconds.')
     lock_resource(db, 'user', user_id)
     token = uid()
     stamp = now() if stamp is None else stamp
@@ -143,9 +143,11 @@ def register_options():
             WHERE i.hash=? AND i.used_at IS NULL AND i.expires_at>? AND u.active=1''', (invitation_hash, stamp)).fetchone()
         if row is None:
             raise ApiError('Invitation is invalid or expired. Contact your authorised operator.', 400, 'INVALID_INVITATION')
+        ceremony_ttl = int(current_app.config.get('AUTH_CEREMONY_TTL_SECONDS', 180))
         options = generate_registration_options(
             rp_id=current_app.config['RP_ID'], rp_name='Smart Attendance', user_id=row['user_id'].encode(),
             user_name=row['reference'], user_display_name=row['name'],
+            timeout=ceremony_ttl * 1000,
             authenticator_selection=AuthenticatorSelectionCriteria(
                 resident_key=ResidentKeyRequirement.REQUIRED, require_resident_key=True,
                 user_verification=UserVerificationRequirement.REQUIRED),
@@ -157,7 +159,7 @@ def register_options():
         db.execute('UPDATE auth_challenges SET used=1 WHERE invitation_hash=?', (invitation_hash,))
         db.execute('INSERT INTO auth_challenges(id,kind,user_id,invitation_hash,challenge,expires_at,used,issued_at) VALUES(?,?,?,?,?,?,0,?)',
                    (challenge_id, 'registration', row['user_id'], invitation_hash, options.challenge,
-                    min(stamp + 60, row['expires_at']), stamp))
+                    min(stamp + ceremony_ttl, row['expires_at']), stamp))
     return jsonify({'challenge_id': challenge_id, 'purpose': row['purpose'], 'options': json.loads(options_to_json(options))})
 
 
@@ -219,13 +221,15 @@ def register_complete():
 def login_options():
     limited('login', client_ip(), current_app.config['AUTH_RATE_LIMIT'])
     request.get_json(silent=True)
+    ceremony_ttl = int(current_app.config.get('AUTH_CEREMONY_TTL_SECONDS', 180))
     options = generate_authentication_options(rp_id=current_app.config['RP_ID'],
+                                              timeout=ceremony_ttl * 1000,
                                               user_verification=UserVerificationRequirement.REQUIRED)
     identifier = uid()
     with transaction() as db:
         stamp = now()
         db.execute('INSERT INTO auth_challenges(id,kind,user_id,invitation_hash,challenge,expires_at,used,issued_at) VALUES(?,?,NULL,NULL,?,?,0,?)',
-                   (identifier, 'login', options.challenge, stamp + 60, stamp))
+                   (identifier, 'login', options.challenge, stamp + ceremony_ttl, stamp))
     return jsonify({'challenge_id': identifier, 'options': json.loads(options_to_json(options))})
 
 

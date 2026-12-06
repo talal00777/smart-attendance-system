@@ -60,7 +60,7 @@
       <article class="auth-block">
         <span class="block-tag">New device</span>
         <h2>Register your device</h2>
-        <p>Enter the single-use enrolment invitation supplied by your administrator.</p>
+        <p>Enter the single-use enrolment invitation supplied by your administrator. Supports this device or a phone camera passkey QR over Bluetooth.</p>
         <form id="register-form">
           <label>Enrolment invitation<input name="invitation" id="invitation" type="password" required autocomplete="off"></label>
           <details><summary>Optional device label</summary><div class="details-body"><label>Device label<input name="label" id="device-label" maxlength="80" placeholder="e.g. Android phone or classroom laptop"></label></div></details>
@@ -247,7 +247,7 @@
             <details>
               <summary>Invitation lifetime (default 15 minutes)</summary>
               <div class="details-body">
-                <label>Invitation lifetime<select name="ttl_seconds"><option value="900">15 minutes (in-person)</option><option value="86400">24 hours (pilot wave)</option><option value="259200">72 hours (onboarding wave)</option></select></label>
+                <label>Invitation lifetime<select name="ttl_seconds"><option value="900">15 minutes (in-person)</option><option value="86400">24 hours (pilot wave)</option><option value="259200">72 hours (onboarding wave)</option><option value="604800">7 days (1 week)</option></select></label>
               </div>
             </details>
             <button>Create invitation</button>
@@ -260,7 +260,7 @@
           <form id="bulk-user-form">
             <label>Default programme &amp; level (students)<select name="programme_id" id="bulk-user-programme-select"><option value="">Unassigned (or per-row CSV)</option></select></label>
             <label>Account CSV<textarea name="csv" rows="5" required placeholder="stu-101,Alex Kim,student&#10;stu-102,Sam Patel,student"></textarea></label>
-            <label>Invitation lifetime<select name="ttl_seconds"><option value="86400">24 hours</option><option value="259200">72 hours</option><option value="900">15 minutes</option></select></label>
+            <label>Invitation lifetime<select name="ttl_seconds"><option value="86400">24 hours</option><option value="259200">72 hours</option><option value="604800">7 days (1 week)</option><option value="900">15 minutes</option></select></label>
             <label class="check"><input type="checkbox" name="skip_existing">Skip existing references</label>
             <button>Provision CSV batch</button>
           </form>
@@ -275,6 +275,7 @@
           <form id="recovery-form" class="form-row">
             <label>Account<select id="recovery-user" name="user_id"></select></label>
             <label>Action<select name="mode" id="recovery-mode"><option value="recover">Recover account (revoke old passkeys)</option><option value="invite-device">Add another device (keep existing passkeys)</option></select></label>
+            <label>Invitation lifetime<select name="ttl_seconds"><option value="900">15 minutes</option><option value="86400">24 hours</option><option value="259200">72 hours</option><option value="604800">7 days (1 week)</option></select></label>
             <label>Reason (no location or biometric data)<input name="reason" required maxlength="300"></label>
             <label class="check"><input type="checkbox" name="identity_checked" required>I have rechecked this person's identity.</label>
             <button>Issue replacement invitation</button>
