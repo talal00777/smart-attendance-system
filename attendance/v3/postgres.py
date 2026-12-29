@@ -85,7 +85,10 @@ class Database:
         finally: self.mode = None
     def close(self):
         try:
-            if self.mode: self.rollback()
+            if self.mode:
+                self.rollback()
+        except psycopg.Error:
+            pass
         finally:
             self.pool.putconn(self.connection)
 
@@ -101,8 +104,10 @@ def acquire(app):
             pool = ConnectionPool(app.config['DATABASE_URL'], min_size=0,
                 max_size=app.config['DB_POOL_MAX'], timeout=app.config['DB_POOL_TIMEOUT'],
                 max_waiting=app.config['DB_POOL_MAX_WAITING'], open=True,
+                check=ConnectionPool.check_connection, max_idle=300, max_lifetime=1800,
                 kwargs={'autocommit': True, 'row_factory': row_factory,
                         'connect_timeout': 5, 'application_name': 'smart-attendance',
+                        'keepalives': 1, 'keepalives_idle': 30, 'keepalives_interval': 10, 'keepalives_count': 3,
                         'options': '-c search_path=' + app.config['DB_SCHEMA']
                             + ' -c statement_timeout=' + str(app.config['DB_STATEMENT_TIMEOUT_MS'])
                             + ' -c lock_timeout=' + str(app.config['DB_LOCK_TIMEOUT_MS'])})
