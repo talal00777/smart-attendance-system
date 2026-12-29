@@ -48,6 +48,45 @@
   <section id="auth-panel" class="landing-forms">
     <div class="auth-stack">
       <div id="browser-compat-warning" class="notice error" role="alert" hidden></div>
+      {% if trial_signup %}
+      <article class="auth-block">
+        <span class="block-tag">New student</span>
+        <h2>Student registration</h2>
+        <p>Register with your name, Neptun code, and passkey.</p>
+        <form id="trial-register-form">
+          <label>Full name<input name="name" id="trial-name" required maxlength="120" autocomplete="name"></label>
+          <label>Neptun code<input name="reference" id="trial-reference" required maxlength="30" autocomplete="off"></label>
+          <label id="trial-programme-field" hidden>Programme &amp; level<select name="programme_id" id="trial-programme-select"></select></label>
+          <details><summary>Optional device label</summary><div class="details-body"><label>Device label<input name="label" id="trial-device-label" maxlength="80"></label></div></details>
+          <button>Register with passkey</button>
+        </form>
+        <div id="trial-passkey-retry" class="actions" hidden>
+          <button id="continue-trial-passkey" type="button">Continue passkey setup</button>
+        </div>
+        <details>
+          <summary>Register with an invitation code</summary>
+          <div class="details-body">
+            <form id="register-form">
+              <label>Enrolment invitation<input name="invitation" id="invitation" type="password" required autocomplete="off"></label>
+              <label>Device label (optional)<input name="label" id="device-label" maxlength="80"></label>
+              <button class="quiet">Register with invitation</button>
+            </form>
+            <div id="register-passkey-retry" class="actions" hidden>
+              <button id="continue-register-passkey" type="button">Continue passkey setup</button>
+            </div>
+          </div>
+        </details>
+      </article>
+      <article class="auth-block">
+        <span class="block-tag">Registered account</span>
+        <h2>Sign in with a passkey</h2>
+        <p>Use the credential registered to your university account.</p>
+        <button id="login">Sign in</button>
+        <div id="login-passkey-retry" class="actions" hidden>
+          <button id="continue-login-passkey" type="button">Continue sign-in</button>
+        </div>
+      </article>
+      {% else %}
       <article class="auth-block">
         <span class="block-tag">Registered account</span>
         <h2>Sign in with a passkey</h2>
@@ -60,7 +99,7 @@
       <article class="auth-block">
         <span class="block-tag">New device</span>
         <h2>Register your device</h2>
-        <p>Enter the single-use enrolment invitation supplied by your administrator.</p>
+        <p>Enter the single-use enrolment invitation supplied by your administrator. Supports this device or a phone camera passkey QR over Bluetooth.</p>
         <form id="register-form">
           <label>Enrolment invitation<input name="invitation" id="invitation" type="password" required autocomplete="off"></label>
           <details><summary>Optional device label</summary><div class="details-body"><label>Device label<input name="label" id="device-label" maxlength="80" placeholder="e.g. Android phone or classroom laptop"></label></div></details>
@@ -70,6 +109,7 @@
           <button id="continue-register-passkey" type="button">Continue passkey setup</button>
         </div>
       </article>
+      {% endif %}
     </div>
   </section>
   </div>
@@ -236,7 +276,22 @@
         <button type="button" class="tab-btn" data-accounts-tab="directory">Account directory &amp; passkeys</button>
         <button type="button" class="tab-btn" data-accounts-tab="recovery">Recovery &amp; extra devices</button>
       </div>
-      <div id="accounts-tab-provision" class="grid two">
+      <div id="accounts-tab-provision">
+        {% if trial_signup %}
+        <article id="trial-qr-card" class="card">
+          <h2>Registration QR</h2>
+          <div class="qr-layout">
+            <img id="trial-qr-image" alt="Registration QR">
+            <div class="stack">
+              <p id="trial-qr-url" class="invitation"></p>
+              <div class="actions">
+                <button id="fullscreen-trial-qr" type="button">Fullscreen QR</button>
+              </div>
+            </div>
+          </div>
+        </article>
+        {% endif %}
+        <div class="grid two">
         <article class="card">
           <h2>Provision an account</h2>
           <form id="user-form">
@@ -247,7 +302,7 @@
             <details>
               <summary>Invitation lifetime (default 15 minutes)</summary>
               <div class="details-body">
-                <label>Invitation lifetime<select name="ttl_seconds"><option value="900">15 minutes (in-person)</option><option value="86400">24 hours (pilot wave)</option><option value="259200">72 hours (onboarding wave)</option></select></label>
+                <label>Invitation lifetime<select name="ttl_seconds"><option value="900">15 minutes (in-person)</option><option value="86400">24 hours (pilot wave)</option><option value="259200">72 hours (onboarding wave)</option><option value="604800">7 days (1 week)</option></select></label>
               </div>
             </details>
             <button>Create invitation</button>
@@ -260,12 +315,13 @@
           <form id="bulk-user-form">
             <label>Default programme &amp; level (students)<select name="programme_id" id="bulk-user-programme-select"><option value="">Unassigned (or per-row CSV)</option></select></label>
             <label>Account CSV<textarea name="csv" rows="5" required placeholder="stu-101,Alex Kim,student&#10;stu-102,Sam Patel,student"></textarea></label>
-            <label>Invitation lifetime<select name="ttl_seconds"><option value="86400">24 hours</option><option value="259200">72 hours</option><option value="900">15 minutes</option></select></label>
+            <label>Invitation lifetime<select name="ttl_seconds"><option value="86400">24 hours</option><option value="259200">72 hours</option><option value="604800">7 days (1 week)</option><option value="900">15 minutes</option></select></label>
             <label class="check"><input type="checkbox" name="skip_existing">Skip existing references</label>
             <button>Provision CSV batch</button>
           </form>
           <div id="bulk-invitation-result" class="invitation" hidden></div>
         </article>
+        </div>
       </div>
       <div id="accounts-tab-directory" hidden></div>
       <div id="accounts-tab-recovery" hidden>
@@ -275,6 +331,7 @@
           <form id="recovery-form" class="form-row">
             <label>Account<select id="recovery-user" name="user_id"></select></label>
             <label>Action<select name="mode" id="recovery-mode"><option value="recover">Recover account (revoke old passkeys)</option><option value="invite-device">Add another device (keep existing passkeys)</option></select></label>
+            <label>Invitation lifetime<select name="ttl_seconds"><option value="900">15 minutes</option><option value="86400">24 hours</option><option value="259200">72 hours</option><option value="604800">7 days (1 week)</option></select></label>
             <label>Reason (no location or biometric data)<input name="reason" required maxlength="300"></label>
             <label class="check"><input type="checkbox" name="identity_checked" required>I have rechecked this person's identity.</label>
             <button>Issue replacement invitation</button>

@@ -313,7 +313,7 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
     if (o.can_manage && !o.archived) {
       const enrolRow = el('div', undefined, 'form-row');
       const reference = el('input');
-      reference.placeholder = 'Student reference';
+      reference.placeholder = 'Student reference / Neptun code';
       enrolRow.append(field('Enrol a student in this course', reference), action('Enrol in course', async () => {
         await api(`/offerings/${o.id}/enrol`, { reference: reference.value });
         reference.value = '';
@@ -321,6 +321,28 @@ export function createAcademicWorkspace({ api, el, field, action, pageControls, 
         await loadRoster();
         if (reloadEligible) await reloadEligible();
       }));
+      enrolRow.append(action('Enrol all eligible cohort students', async () => {
+        const refs = [];
+        let offset = 0;
+        while (refs.length < 500) {
+          const pageRes = await api(`/offerings/${o.id}/eligible-students?limit=100&offset=${offset}`);
+          for (const u of pageRes.students || []) refs.push(u.reference);
+          if (!pageRes.page?.has_more || !(pageRes.students || []).length) break;
+          offset = pageRes.page.next_offset;
+        }
+        if (!refs.length) {
+          notice(prog ? `No remaining eligible ${prog} students found for Section ${o.section}.` : 'No remaining eligible unassigned students found.', true);
+          return;
+        }
+        const cohortTag = prog ? `eligible ${prog}` : 'eligible unassigned';
+        if (!await confirmAction(`Enrol all ${refs.length} ${cohortTag} student(s) into ${o.code} (Section ${o.section})?`)) return;
+        const res = await api(`/offerings/${o.id}/enrol/bulk`, { references: refs });
+        const parts = [`Enrolled ${res.enrolled.length} student(s) into ${o.code} (Section ${o.section}).`];
+        if (res.rejected?.length) parts.push(`Skipped ${res.rejected.length} ineligible/conflicting.`);
+        notice(parts.join(' '));
+        await loadRoster();
+        if (reloadEligible) await reloadEligible();
+      }, 'quiet'));
       card.append(enrolRow);
 
       const eligibleDetails = el('details');
